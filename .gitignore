@@ -1,0 +1,12 @@
+/node_modules/
+/dist/
+/.test-build/
+/artifacts/
+/coverage/
+*.tgz
+*.log
+.env
+.env.*
+.DS_Store
+/AGENTS.md
+/QUALITY_REVIEW.md

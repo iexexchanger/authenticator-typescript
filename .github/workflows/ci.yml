@@ -1,0 +1,26 @@
+name: TypeScript SDK
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Install the pinned toolchain
+        run: |
+          corepack enable pnpm
+          corepack pnpm install --frozen-lockfile
+      - name: Verify TypeScript, unit tests, interoperability, examples and the installed archive
+        run: corepack pnpm check

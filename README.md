@@ -13,7 +13,7 @@ The **TypeScript SDK** runs on your Node.js server. Use it to pair a phone with 
 ## Install
 
 ```sh
-npm install github:iexexchanger/authenticator-typescript
+npm install @iexexchanger/authenticator
 ```
 
 ## Verify a sign-in

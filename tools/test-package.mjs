@@ -34,7 +34,11 @@ const installed = join(consumer, 'node_modules', manifest.name)
  * @returns The complete manifest used by npm in the isolated release directory.
  */
 function runtimeManifest() {
-    assert.equal(manifest.private, true)
+    assert.equal(manifest.private, undefined)
+    assert.deepEqual(manifest.publishConfig, {
+        access: 'public',
+        registry: 'https://registry.npmjs.org/',
+    })
     assert.deepEqual(Object.keys(manifest.dependencies), ['tr46'])
     assert.deepEqual(manifest.optionalDependencies ?? {}, {})
     assert.deepEqual(Object.keys(manifest.exports), ['.'])
@@ -47,7 +51,7 @@ function runtimeManifest() {
     const keys = [
         'name',
         'version',
-        'private',
+        'publishConfig',
         'description',
         'license',
         'repository',

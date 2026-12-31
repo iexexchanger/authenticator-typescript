@@ -1,8 +1,8 @@
 # Release notes
 
-## 2.0.0 · Release candidate
+## 1.0.2 · 2026-12-31
 
-This is a breaking API change from TypeScript 0.1.x. Existing device keys and wire formats remain usable with their original settings. Changing the SDK alone does not require users to enroll again.
+Install the first stable TypeScript release with `npm install @iexexchanger/authenticator`. Applications using the earlier static API need to update their calls. Existing device keys and wire formats remain usable with their original settings. Changing the SDK alone does not require users to enroll again.
 
 ### Application changes
 

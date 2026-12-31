@@ -1,7 +1,10 @@
 {
     "name": "@iexexchanger/authenticator",
-    "version": "2.0.0",
-    "private": true,
+    "version": "1.0.2",
+    "publishConfig": {
+        "access": "public",
+        "registry": "https://registry.npmjs.org/"
+    },
     "description": "TypeScript SDK for iEX Authenticator. Enroll devices, verify one-time sign-in codes and confirm transactions on your Node.js server.",
     "repository": {
         "type": "git",

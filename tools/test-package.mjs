@@ -35,6 +35,7 @@ const installed = join(consumer, 'node_modules', manifest.name)
  */
 function runtimeManifest() {
     assert.equal(manifest.private, undefined)
+    assert.equal(manifest.license, 'MIT')
     assert.deepEqual(manifest.publishConfig, {
         access: 'public',
         registry: 'https://registry.npmjs.org/',
@@ -75,10 +76,10 @@ function runtimeManifest() {
  * and one declaration file. Deriving paths from source keeps stale output,
  * source maps, hidden directories and uncompiled files out of the release.
  *
- * @returns Sorted paths relative to the install root, including the four guides.
+ * @returns Sorted paths relative to the install root, including the license and guides.
  */
 function distributionFiles() {
-    const files = ['README.md', 'ARCHITECTURE.md', 'CHANGELOG.md', 'SECURITY.md']
+    const files = ['LICENSE', 'README.md', 'ARCHITECTURE.md', 'CHANGELOG.md', 'SECURITY.md']
     const source = join(root, 'src')
     for (const entry of readdirSync(source, { recursive: true, withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith('.ts')) {

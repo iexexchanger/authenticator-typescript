@@ -1,5 +1,9 @@
 # Release notes
 
+## 1.0.3 · 2026-12-31
+
+This release declares the [MIT license](LICENSE) in the package metadata and includes the full license text with the SDK. The public API and verification behavior are unchanged.
+
 ## 1.0.2 · 2026-12-31
 
 Install the first stable TypeScript release with `npm install @iexexchanger/authenticator`. Applications using the earlier static API need to update their calls. Existing device keys and wire formats remain usable with their original settings. Changing the SDK alone does not require users to enroll again.

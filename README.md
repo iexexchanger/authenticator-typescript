@@ -199,3 +199,7 @@ The [TypeScript examples](https://github.com/iexexchanger/authenticator-typescri
 The package exports ES modules and TypeScript declarations. For type checking, use `NodeNext` and install `@types/node` for Node.js globals such as `Buffer`. Use `.mts` files or set `"type": "module"` in your application.
 
 To run the checks from a source checkout, use the runtime in `.nvmrc` and the package manager in `package.json`. Run `corepack pnpm install --no-lockfile --ignore-scripts` followed by `corepack pnpm check`.
+
+## License
+
+[MIT](LICENSE) © 2026 iEXExchanger

@@ -15,12 +15,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+
+      - name: Reject tracked local files and dependency locks
+        run: |
+          git ls-files --cached --ignored --exclude-standard
+          test -z "$(git ls-files --cached --ignored --exclude-standard)"
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .nvmrc
-      - name: Install the pinned toolchain
+
+      - name: Resolve development tools and optional integrations
         run: |
           corepack enable pnpm
-          corepack pnpm install --frozen-lockfile
-      - name: Verify TypeScript, unit tests, interoperability, examples and the installed archive
-        run: corepack pnpm check
+          pnpm install --no-lockfile --ignore-scripts
+
+      - name: Audit the dependencies installed for this run
+        run: |
+          audit_dir="$(mktemp -d)"
+          cp package.json "$audit_dir/"
+          cp node_modules/.pnpm/lock.yaml "$audit_dir/pnpm-lock.yaml"
+          cd "$audit_dir"
+          pnpm audit
+
+      - name: Verify types, examples, coverage and the installed archive
+        run: |
+          pnpm check
+          test ! -e pnpm-lock.yaml
+          cd artifacts
+          sha256sum --check *.tgz.sha256

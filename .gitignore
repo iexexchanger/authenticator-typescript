@@ -1,12 +1,40 @@
-/node_modules/
+# Local dependency state and generated release artifacts stay outside the SDK.
+*.lock
+pnpm-lock*.yaml
+package-lock.json
+npm-shrinkwrap.json
+bun.lockb
+*.zip
+*.tgz
+*.sha256
 /dist/
-/.test-build/
 /artifacts/
 /coverage/
-*.tgz
-*.log
-.env
-.env.*
+
+# Developer settings, temporary files and assistant notes are machine-specific.
+.idea/
+.vscode/
 .DS_Store
+*.log
+*.local.*
+*.swp
+*~
 /AGENTS.md
 /QUALITY_REVIEW.md
+/.codex/
+/.cache/
+
+# Credentials and local registry configuration never belong in a library checkout.
+.env
+.env.*
+.npmrc
+auth.json
+*.pem
+*.key
+*.p12
+
+# Build tests separately to keep emitted fixtures out of the npm archive.
+node_modules/
+/.test-build/
+/.pnpm-store/
+*.tsbuildinfo

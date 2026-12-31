@@ -1,68 +1,112 @@
 import { InvalidEnrollmentError } from '../errors.js'
+import { isRequestObject } from '../internal/input.js'
 import type { Position } from '../internal/positions.js'
 import type { CredentialProfile } from '../profiles.js'
 import { issueKey, type SharedSecret } from '../secrets/secret.js'
-import { parseRegistration } from './parser.js'
+import { importLink } from './parser.js'
 import { Enrollment, type Account } from './registration.js'
 
-/** Common operations for a stateless module that owns a validated, immutable issuer profile. */
+/**
+ * Bind restoration and independent key issuance to one credential profile.
+ *
+ * Every operation reads the same immutable issuer policy. The resource can
+ * be reused across devices since it retains no key, counter or acceptance data.
+ */
 export abstract class Credential<P extends CredentialProfile> {
     readonly profile: P
 
-    /** Capture settings only. Keys and replay history belong to individual callers. */
+    /**
+     * Capture the validated profile after the resource has selected its protocol.
+     *
+     * @param profile SDK-owned settings independent of the caller's options object.
+     */
     protected constructor(profile: P) {
         this.profile = Object.freeze(profile)
         Object.freeze(this)
     }
 
     /**
-     * Create a key of the exact size used by this profile's enrollment flow.
+     * Obtain a new key for a caller that handles its own provisioning.
      *
-     * @returns A fresh credential with separate byte and Base32 accessors.
-     * @throws CodeGenerationError if the system random source is unavailable.
+     * @returns A fresh credential using the key size required by this profile.
+     * @throws CodeGenerationError when the local random provider is unavailable.
      */
     generateSecret(): SharedSecret {
         return issueKey(this.profile)
     }
 
     /**
-     * Import only links whose settings and key satisfy the selected module.
+     * Import a setup URI using this resource's trusted settings.
      *
-     * @param uri Exact setup link obtained from the intended issuer.
-     * @returns A canonical registration preserving its key and the module's key policy.
-     * @throws InvalidEnrollmentError for malformed or incompatible registrations.
+     * @param uri Original registration link obtained from the intended issuer.
+     * @returns The preserved key and labels bound to the complete selected policy.
+     * @throws InvalidEnrollmentError for malformed or incompatible credentials.
      */
     import(uri: string): Enrollment<P> {
-        return parseRegistration(uri, this.profile)
+        return importLink(uri, this.profile)
     }
 }
 
 /**
- * Every account-based issuance requires an issuer, even though a legacy import may omit one.
- * Capture the supplied labels once before generating a key. Only HOTP supplies an initial counter.
+ * Issue an account registration for a time-based, counter or OCRA resource.
+ *
+ * @param profile Trusted settings for the new credential.
+ * @param account Display names and optional local search hint.
+ * @param initialCounter Explicit HOTP starting position or null for other profiles.
+ * @returns A registration whose URI contains its independently generated key.
+ * @throws InvalidEnrollmentError for missing or malformed labels.
+ * @throws InvalidCounterError if the initial position cannot advance.
  */
 export function issueAccount<P extends CredentialProfile>(
     profile: P,
     account: Account,
     initialCounter: Position | null,
 ): Enrollment<P> {
-    const issuer = account?.issuer
-    if (typeof issuer !== 'string') {
-        throw new InvalidEnrollmentError('An issuer is required.')
+    if (!isRequestObject(account)) {
+        throw new InvalidEnrollmentError('Expected an enrollment account.')
     }
-    const { accountName } = account
-    return new Enrollment(profile, issueKey(profile), issuer, accountName, initialCounter)
+    const { issuer, accountName, searchDomain } = account
+    if (typeof issuer !== 'string') {
+        throw new InvalidEnrollmentError('New credentials require an issuer.')
+    }
+    return new Enrollment(profile, { issuer, label: accountName, searchDomain, initialCounter }, 'issue')
 }
 
-/** Timed and OCRA enrollment share the same issuer and account identity contract. */
+/**
+ * Create a registration whose identity is the exact service used by Scan.
+ *
+ * @param profile The service-bound challenge profile.
+ * @param serviceId Original ASCII identifier expected in future operation challenges.
+ * @param searchDomain Optional hostname for local search, separate from service identity.
+ * @returns A Scan registration without account labels or a counter.
+ * @throws InvalidEnrollmentError for a malformed identifier or search hint.
+ */
+export function issueService<P extends { readonly kind: 'scan-v1' }>(
+    profile: P,
+    serviceId: string,
+    searchDomain?: string,
+): Enrollment<P> {
+    return new Enrollment(
+        profile,
+        { issuer: null, label: serviceId, searchDomain, initialCounter: null },
+        'issue',
+    )
+}
+
+/**
+ * Share one enrollment signature between timed codes and OCRA.
+ *
+ * HOTP instead requires counter-aware issuance. Scan takes a service
+ * identifier. All paths construct the same immutable registration result.
+ */
 export abstract class AccountCredential<P extends CredentialProfile> extends Credential<P> {
     /**
-     * Issue a fresh credential. Store its key and settings until possession is confirmed.
+     * Prepare a fresh pending credential for the named account.
      *
-     * @param account UTF-8 issuer and account labels for display on the device.
-     * @returns A registration with a manual key and an equivalent setup URI.
-     * @throws InvalidEnrollmentError if either label is invalid.
-     * @throws CodeGenerationError if the host cannot issue a new key.
+     * @param account Service name, account label and optional search hostname.
+     * @returns A protected registration to retain until possession is confirmed.
+     * @throws InvalidEnrollmentError if the issuer, account or hint is invalid.
+     * @throws CodeGenerationError if no fresh key can be obtained.
      */
     enroll(account: Account): Enrollment<P> {
         return issueAccount(this.profile, account, null)

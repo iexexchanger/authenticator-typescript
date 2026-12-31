@@ -2,13 +2,23 @@ import { readFileSync } from 'node:fs'
 import { strict as assert } from 'node:assert'
 import { Authenticator, type CodeWidth } from '../src/index.js'
 
-/** Preserve the exact public fixture bytes. The keys are the RFC 4226 and RFC 6238 examples. */
+const auth = new Authenticator()
+
+/**
+ * Select the public RFC 4226 or RFC 6238 fixture by decoded byte length.
+ *
+ * Each call imports a fresh view so that no test can change the key material
+ * used by a later timing or counter scenario.
+ */
 export function referenceSecret(size: 20 | 32 = 32) {
     const bytes = Buffer.from('12345678901234567890123456789012', 'ascii')
-    return Authenticator.secrets().fromBytes(bytes.subarray(0, size))
+    return auth.secrets.fromBytes(bytes.subarray(0, size))
 }
 
-/** Keep stable line numbers so failures can be replayed against the pinned Rust revision. */
+/**
+ * Preserve the fixture order from the pinned Rust revision. An unexpected line
+ * count indicates that the reference corpus changed and needs explicit review.
+ */
 export function rows(name: string, expectedCount: number) {
     const lines = readFileSync('tests/fixtures/' + name, 'utf8')
         .trimEnd()
@@ -17,6 +27,10 @@ export function rows(name: string, expectedCount: number) {
     return lines
 }
 
+/**
+ * Narrow a numeric field only after checking the fixture grammar.
+ * This keeps a malformed row from silently selecting a default display width.
+ */
 export function width(input: number): CodeWidth {
     assert.ok(input === 6 || input === 7 || input === 8)
     return input

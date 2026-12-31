@@ -4,11 +4,20 @@ import { createHmac } from 'node:crypto'
 import { Authenticator, InvalidChallengeError } from '../src/index.js'
 import { referenceSecret } from './fixtures.js'
 
-const scan = Authenticator.scan()
+const auth = new Authenticator()
+
+const scan = auth.scan
 const context = { serviceId: 'demo', unixSeconds: 40, expiresAt: 160 }
 const payment = { ...context, amount: '45.1200', asset: 'USD', recipient: 'A-24' }
 
-/** Independent test oracle for synthetic operation fixtures. It signs exactly the displayed bytes. */
+/**
+ * Check arbitrary nonces using the published example key and the complete original payload.
+ * This reference uses its own truncation expression so changing the SDK formatter also has
+ * to agree with the operation bytes checked in the independent Rust fixture suite.
+ *
+ * @param payload Exact action text including a synthetic or generated nonce and deadline.
+ * @returns The eight-digit response for the public example key.
+ */
 function expectedResponse(payload: string): string {
     const digest = createHmac('sha256', '12345678901234567890123456789012').update(payload, 'utf8').digest()
     const offset = digest.readUInt8(31) % 16
@@ -146,9 +155,22 @@ for (const [index, originalPayload] of invalid.entries()) {
 }
 for (const question of ['', '0', '0000000', '00000000 ', '00000000\n', 'abcdefgh', '００００００００']) {
     test(`OCRA preserves question width and alphabet ${JSON.stringify(question)}`, () => {
-        assert.equal(
-            Authenticator.ocra().verify({ secret: referenceSecret(20), question, response: '237653' }),
-            false,
-        )
+        assert.equal(auth.ocra.verify({ secret: referenceSecret(20), question, response: '237653' }), false)
     })
 }
+
+test('a feature change captures the service once for both encoded identifiers', () => {
+    let reads = 0
+    const challenge = scan.forSecurityChange({
+        ...context,
+        get serviceId() {
+            reads += 1
+            return reads === 1 ? 'demo' : 'changed'
+        },
+        action: 'DISABLE',
+        feature: 'PASSKEY',
+    })
+
+    assert.equal(reads, 1)
+    assert.match(challenge.revealPayload(), /^IEX-SIGN-2\|demo\|SECURITY\|DISABLE\|PASSKEY\|demo\|/)
+})

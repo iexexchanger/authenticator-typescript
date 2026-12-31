@@ -1,11 +1,19 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { isUint8Array } from 'node:util/types'
-import { CodeGenerationError, InvalidSecretError, InvalidRecoveryCodeCountError } from '../errors.js'
-import { Redacted, SensitiveText } from '../internal/sensitive.js'
+import { CodeGenerationError, InvalidSecretError } from '../errors.js'
+import { Redacted } from '../internal/sensitive.js'
 import type { CredentialProfile, HmacAlgorithm } from '../profiles.js'
-import { decodeBase32, encodeBase32, maximumKeyBytes } from './base32.js'
+import { decodeBase32, encodeBase32 } from './base32.js'
+import { keyPolicy, requireKeySize } from './policy.js'
 
-/** Request randomness only during issuance. Deterministic calculations never call this helper. */
+/**
+ * Obtain independent entropy only for explicit issuance operations.
+ *
+ * @internal
+ * @param size Requested byte count selected by a protocol or recovery policy.
+ * @returns A new temporary buffer whose lifetime belongs to the caller.
+ * @throws CodeGenerationError if the local provider cannot supply randomness.
+ */
 export function freshBytes(size: number): Buffer {
     try {
         return randomBytes(size)
@@ -14,114 +22,113 @@ export function freshBytes(size: number): Buffer {
     }
 }
 
-/** Key bytes are private, copied on input and never exposed as a shared mutable view. */
+/**
+ * Take ownership of exactly the visible part of a byte view.
+ *
+ * Node buffers can share a larger allocation. Reading the intrinsic length
+ * avoids trusting instance properties on a caller-supplied typed array. The
+ * allocation is bounded even if the caller uses a growable backing store.
+ *
+ * @param source Bytes supplied by a caller or an internal decoder.
+ * @returns A private copy whose backing store has exactly the required size.
+ * @throws InvalidSecretError for a wrong view type, invalid size or failed copy.
+ */
+function copyKey(source: Uint8Array): Uint8Array {
+    if (!isUint8Array(source)) {
+        throw new InvalidSecretError('Expected key material in a Uint8Array.')
+    }
+    const size = Reflect.get(Uint8Array.prototype, 'byteLength', source)
+    requireKeySize(size)
+    const owned = new Uint8Array(size)
+    try {
+        owned.set(source)
+    } catch {
+        owned.fill(0)
+        throw new InvalidSecretError('The supplied key view is unavailable.')
+    }
+    return owned
+}
+
+/**
+ * Hold a credential in a private immutable wrapper for repeated local use.
+ *
+ * The byte view never escapes. Explicit exports return independent data
+ * and are subject to the application's storage and disclosure policies.
+ */
 export class SharedSecret extends Redacted {
     readonly #bytes: Uint8Array
 
-    /** Import decoded key material, bounded before allocation. */
+    /**
+     * Capture decoded bytes and freeze the visible credential object.
+     *
+     * @param source A validated representation of 16 through 1,024 bytes.
+     * @throws InvalidSecretError if the material cannot be imported.
+     */
     constructor(source: Uint8Array) {
         super()
-        if (!isUint8Array(source) || source.byteLength < 16 || source.byteLength > maximumKeyBytes) {
-            throw new InvalidSecretError('A shared key must contain 16 to 1024 bytes.')
-        }
-        // Copy just the visible range, including when a Buffer shares its backing store.
-        this.#bytes = new Uint8Array(source)
+        this.#bytes = copyKey(source)
         Object.freeze(this)
     }
 
     /**
-     * Compute a single HMAC against the owned key without exposing an exported byte copy for
-     * each candidate in a verification window. Each call creates an independent HMAC context.
+     * Compute one protocol digest directly against the owned key.
      *
-     * @internal Only the SDK's protocol implementations select a digest and encode the message.
-     * @throws CodeGenerationError if the local cryptography provider rejects the calculation.
+     * Each candidate receives an independent Node HMAC context. The operation
+     * needs no separate copy of the secret for each position in a window.
+     *
+     * @internal
+     * @param secret Imported key validated against the selected profile.
+     * @param algorithm Digest name fixed by that profile.
+     * @param message Exact protocol bytes, including byte order and domain.
+     * @returns A fresh digest for truncation by the calling calculator.
+     * @throws CodeGenerationError if the local provider rejects the operation.
      */
     static hmac(secret: SharedSecret, algorithm: HmacAlgorithm, message: Uint8Array): Buffer {
         try {
-            return createHmac(algorithm, secret.#bytes).update(message).digest()
+            const context = createHmac(algorithm, secret.#bytes)
+            context.update(message)
+            return context.digest()
         } catch {
             throw new CodeGenerationError('Local HMAC computation failed.')
         }
     }
 
-    /** Number of raw key bytes, independent of the encoded text length. */
+    /**
+     * Read the decoded key size without producing a copy of the material.
+     *
+     * @returns The exact byte length used by the HMAC provider.
+     */
     get byteLength(): number {
-        return this.#bytes.length
+        return this.#bytes.byteLength
     }
 
-    /** Return a fresh copy. Mutating the copy cannot change this credential. */
+    /**
+     * Export binary material for a protected application-owned store.
+     *
+     * @returns A detached copy whose mutation cannot change future calculations.
+     */
     revealBytes(): Uint8Array {
         return this.#bytes.slice()
     }
 
-    /** Return the manual key as canonical uppercase Base32 without padding. */
+    /**
+     * Export the manual setup key for a trusted display or URI builder.
+     *
+     * @returns The complete uppercase key without padding. Keep it out of logs.
+     */
     revealBase32(): string {
         return encodeBase32(this.#bytes)
     }
 }
 
-/** Import methods keep text encoding explicit at the application boundary. */
-export const secrets = Object.freeze({
-    /**
-     * Copy raw bytes. Strings must be decoded explicitly by the application.
-     *
-     * @param source Decoded key material supplied by the application.
-     * @returns An independent copy. Later changes to the input cannot change the key.
-     * @throws InvalidSecretError if the input is outside 16–1,024 bytes.
-     */
-    fromBytes(source: Uint8Array): SharedSecret {
-        return new SharedSecret(source)
-    },
-
-    /**
-     * Check padding and unused bits before accepting an encoded key.
-     *
-     * @param encoded ASCII RFC 4648 text with canonical optional padding.
-     * @returns A key whose manual representation is always uppercase and unpadded.
-     * @throws InvalidSecretError for malformed text, ambiguous padding or invalid size.
-     */
-    fromBase32(encoded: string): SharedSecret {
-        const bytes = decodeBase32(encoded)
-        try {
-            return new SharedSecret(bytes)
-        } finally {
-            bytes.fill(0)
-        }
-    },
-})
-
-/** Fresh TOTP keys follow the digest size. Fixed iEX formats and OCRA also enforce this on import. */
-function issuanceSize(profile: CredentialProfile): number {
-    if (profile.kind === 'hotp' || profile.kind === 'ocra-qn08') {
-        return 20
-    }
-    if (profile.kind === 'totp') {
-        if (profile.algorithm === 'SHA1') {
-            return 20
-        }
-        if (profile.algorithm === 'SHA512') {
-            return 64
-        }
-    }
-    return 32
-}
-
-/** Apply the caller's trusted profile even when a URI advertises identical public settings. */
-export function validateKey(secret: SharedSecret, profile: CredentialProfile): void {
-    if (!(secret instanceof SharedSecret)) {
-        throw new InvalidSecretError('Expected an imported shared secret.')
-    }
-    if (profile.kind === 'hotp' || (profile.kind === 'totp' && !profile.requiresIexKey)) {
-        return
-    }
-    if (secret.byteLength !== issuanceSize(profile)) {
-        throw new InvalidSecretError('Key length does not match the selected profile.')
-    }
-}
-
-/** Issue fresh key bytes and clear the temporary allocation after the credential copies it. */
-export function issueKey(profile: CredentialProfile): SharedSecret {
-    const bytes = freshBytes(issuanceSize(profile))
+/**
+ * Limit the lifetime of buffers created by the SDK itself.
+ *
+ * @param bytes A decoder or random source allocation, never caller-owned input.
+ * @returns The credential after its temporary material has been cleared.
+ * @throws InvalidSecretError when admission of the temporary bytes fails.
+ */
+function consumeTemporary(bytes: Uint8Array): SharedSecret {
     try {
         return new SharedSecret(bytes)
     } finally {
@@ -129,29 +136,61 @@ export function issueKey(profile: CredentialProfile): SharedSecret {
     }
 }
 
-/** Generate one-time backup values. The host owns disclosure, storage, replacement and redemption. */
-export const recoveryCodes = Object.freeze({
+/**
+ * Apply the stored profile on every import and calculation.
+ *
+ * @param secret Credential returned by a public key reader or issuance operation.
+ * @param profile Trusted settings independent of any submitted response.
+ * @throws InvalidSecretError for an unknown credential or incompatible key length.
+ */
+export function validateKey(secret: SharedSecret, profile: CredentialProfile): void {
+    if (!(secret instanceof SharedSecret)) {
+        throw new InvalidSecretError('Expected an imported shared secret.')
+    }
+    const policy = keyPolicy(profile)
+    if (policy.exactOnImport && secret.byteLength !== policy.issueBytes) {
+        throw new InvalidSecretError('Key length does not match the selected profile.')
+    }
+}
+
+/**
+ * Issue a single independent credential for the selected module.
+ *
+ * @param profile Settings chosen for the new registration.
+ * @returns A fresh secret ready for storage or assignment to one enrollment.
+ * @throws CodeGenerationError when the random source is unavailable.
+ */
+export function issueKey(profile: CredentialProfile): SharedSecret {
+    const policy = keyPolicy(profile)
+    return consumeTemporary(freshBytes(policy.issueBytes))
+}
+
+/**
+ * Import stored credentials through explicit binary and text boundaries.
+ *
+ * These operations enforce general size and representation constraints.
+ * Each credential resource separately enforces its trusted key policy.
+ */
+export const secrets = Object.freeze({
     /**
-     * Issue 1–100 independent 128-bit codes, encoded as 26 uppercase Base32 characters each.
+     * Restore a binary key from its exact visible byte range.
      *
-     * @param count Size of the fresh batch. Omit to generate ten recovery values.
-     * @returns Immutable collection of protected values. Display each only to its owner.
-     * @throws InvalidRecoveryCodeCountError for a fractional or out-of-bounds count.
-     * @throws CodeGenerationError when the local random source fails.
+     * @param source Decoded bytes, including Buffer slices from a protected store.
+     * @returns An independent credential. The caller retains its original bytes.
+     * @throws InvalidSecretError for unexpected input or a key outside 16–1,024 bytes.
      */
-    generate(count = 10): readonly SensitiveText[] {
-        if (!Number.isInteger(count) || count < 1 || count > 100) {
-            throw new InvalidRecoveryCodeCountError('A recovery batch requires 1 to 100 entries.')
-        }
-        const values: SensitiveText[] = []
-        for (let index = 0; index < count; index++) {
-            const raw = freshBytes(16)
-            try {
-                values.push(new SensitiveText(encodeBase32(raw)))
-            } finally {
-                raw.fill(0)
-            }
-        }
-        return Object.freeze(values)
+    fromBytes(source: Uint8Array): SharedSecret {
+        return new SharedSecret(source)
+    },
+
+    /**
+     * Restore a manual key with strict RFC 4648 padding and trailing-bit checks.
+     *
+     * @param encoded ASCII Base32 text with optional canonical padding.
+     * @returns A credential with the same binary representation as a raw import.
+     * @throws InvalidSecretError for malformed text or an unsupported key size.
+     */
+    fromBase32(encoded: string): SharedSecret {
+        return consumeTemporary(decodeBase32(encoded))
     },
 })

@@ -1,0 +1,3 @@
+# This library resolves the dependency ranges a fresh consumer will see.
+# Apply the same policy to commands that automatically prepare dependencies.
+lockfile: false

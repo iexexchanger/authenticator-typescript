@@ -11,11 +11,18 @@ import {
     type QrCodeRenderer,
 } from '../src/index.js'
 
+const auth = new Authenticator()
+
 const account = { issuer: 'Café Test', accountName: 'demo+test@example.test' }
 
-/** Decode the actual raster with a different implementation and compare the raw QR byte segment. */
-async function verifyPng(payload: QrPayload, expected: string) {
-    const bytes = await Authenticator.qr().renderPng(payload)
+/**
+ * Decode a real image with an independent implementation and compare payload bytes.
+ *
+ * @param payload Protected input produced by enrollment or operation issuance.
+ * @param expected Exact serialized text that must reach a local scanner.
+ */
+async function verifyPng(payload: QrPayload, expected: string): Promise<void> {
+    const bytes = await auth.qr.renderPng(payload)
     const png = PNG.sync.read(Buffer.from(bytes))
     assert.equal(png.height, png.width)
     const rgba = new Uint8ClampedArray(png.data)
@@ -25,13 +32,14 @@ async function verifyPng(payload: QrPayload, expected: string) {
 }
 
 const modules = [
-    Authenticator.totp(),
-    Authenticator.totp(TotpProfile.compatible()),
-    Authenticator.totp(TotpProfile.custom({ algorithm: 'SHA512', digits: 7, periodSeconds: 45 })),
-    Authenticator.hotp(),
-    Authenticator.mixedCodes(),
-    Authenticator.letterCodes(),
-    Authenticator.ocra(),
+    auth.totp,
+    new Authenticator({ totp: TotpProfile.compatible() }).totp,
+    new Authenticator({ totp: TotpProfile.custom({ algorithm: 'SHA512', digits: 7, periodSeconds: 45 }) })
+        .totp,
+    auth.hotp,
+    auth.mixed,
+    auth.letters,
+    auth.ocra,
 ]
 for (const [index, module] of modules.entries()) {
     test(`PNG round trip for ${module.profile.kind} registration ${index + 1}`, async () => {
@@ -41,7 +49,7 @@ for (const [index, module] of modules.entries()) {
 }
 
 test('Scan registration and operation encode different original bytes', async () => {
-    const scan = Authenticator.scan()
+    const scan = auth.scan
     const uri = scan.enroll('demo').uri
     await verifyPng(uri, uri.reveal())
     const challenge = scan.forPayment({
@@ -56,21 +64,21 @@ test('Scan registration and operation encode different original bytes', async ()
 })
 
 test('exact capacity renders and a single additional byte rejects before encoding', async () => {
-    const key = Authenticator.secrets().fromBytes(new Uint8Array(1024).fill(120))
+    const key = auth.secrets.fromBytes(new Uint8Array(1024).fill(120))
     const base = 'otpauth://totp/' + '!'.repeat(80) + ':'
     const suffix = '?secret=' + key.revealBase32()
-    const atLimit = Authenticator.enrollmentUris().parse(base + 'a'.repeat(146) + suffix).uri
+    const atLimit = auth.enrollment.parse(base + 'a'.repeat(146) + suffix).uri
     assert.equal(atLimit.reveal().length, 2331)
     await verifyPng(atLimit, atLimit.reveal())
-    const tooLarge = Authenticator.enrollmentUris().parse(base + 'a'.repeat(147) + suffix).uri
+    const tooLarge = auth.enrollment.parse(base + 'a'.repeat(147) + suffix).uri
     assert.equal(tooLarge.reveal().length, 2332)
-    await assert.rejects(Authenticator.qr().renderPng(tooLarge), QrCapacityExceededError)
+    await assert.rejects(auth.qr.renderPng(tooLarge), QrCapacityExceededError)
 })
 
 test('an encoding failure does not retain the underlying error or affect later renders', async (context) => {
     const encoder = await import('qrcode')
-    const uri = Authenticator.scan().enroll('image-test').uri
-    const renderer = Authenticator.qr()
+    const uri = auth.scan.enroll('image-test').uri
+    const renderer = auth.qr
     context.mock.method(encoder.default, 'toBuffer', () => {
         throw new Error('synthetic encoding detail')
     })
@@ -88,17 +96,21 @@ test('an encoding failure does not retain the underlying error or affect later r
 })
 
 test('custom renderers do not change future selections', async () => {
-    const input = Authenticator.scan().enroll('demo').uri
+    const input = auth.scan.enroll('demo').uri
     const renderer: QrCodeRenderer = {
+        /**
+         * Assert the renderer receives the original protected wrapper.
+         * Forward it locally to compare both rendering paths byte for byte.
+         */
         async renderPng(payload) {
             assert.equal(payload, input)
-            return Authenticator.qr().renderPng(payload)
+            return auth.qr.renderPng(payload)
         },
     }
-    const selected = Authenticator.qr(renderer)
+    const selected = new Authenticator({ qrRenderer: renderer }).qr
     assert.equal(selected, renderer)
-    assert.notEqual(selected, Authenticator.qr())
-    const plain = await Authenticator.qr().renderPng(input)
+    assert.notEqual(selected, auth.qr)
+    const plain = await auth.qr.renderPng(input)
     const custom = await selected.renderPng(input)
     assert.ok(Buffer.from(custom).equals(plain), 'The custom renderer changed the image bytes.')
 })

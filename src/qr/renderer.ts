@@ -1,58 +1,102 @@
-import { ScanChallenge } from '../challenges/scan-protocol.js'
 import { EnrollmentUri } from '../enrollment/registration.js'
 import { QrCapacityExceededError, QrRendererUnavailableError, QrRenderingError } from '../errors.js'
+import { ScanChallenge } from '../internal/scan-protocol.js'
+import { maximumPayloadBytes } from './capacity.js'
 
-/** Only an enrollment link or an issued operation can be passed to the built-in renderer. */
+/**
+ * Values that carry complete, already serialized device instructions.
+ *
+ * A renderer preserves the issued bytes, including any decimal spelling,
+ * nonce and expiry. It never rebuilds the operation from application data.
+ */
 export type QrPayload = EnrollmentUri | ScanChallenge
 
-/** Trusted local plugin. The implementation receives sensitive data and must keep it on this host. */
+/**
+ * Local extension point for an application-controlled image backend.
+ *
+ * The implementation can see the whole credential or operation. Select a
+ * trusted provider that keeps payloads in memory and sanitizes its errors.
+ */
 export interface QrCodeRenderer {
     /**
-     * Produce PNG bytes in memory. Reject failures without forwarding sensitive payloads.
+     * Encode the exact payload as a single scannable PNG.
      *
-     * @param input Setup link or exact pending operation.
-     * @returns In-memory PNG bytes requiring the same protection as the original payload.
-     * @throws QrCapacityExceededError if the data exceeds one supported symbol.
-     * @throws QrRendererUnavailableError when the built-in encoder is missing.
-     * @throws QrRenderingError when local rendering fails.
+     * @param input Protected registration, encrypted envelope or Scan challenge.
+     * @returns Image bytes requiring the same protection as the original value.
+     * @throws QrCapacityExceededError if the original text exceeds one symbol.
+     * @throws QrRendererUnavailableError if the configured encoder is absent.
+     * @throws QrRenderingError when local encoding fails.
      */
     renderPng(input: QrPayload): Promise<Uint8Array>
 }
 
-/** Load the optional encoder on demand so verifier-only consumers have no image dependency. */
-async function encoder() {
+/**
+ * Resolve the optional package before attempting to initialize its provider.
+ *
+ * A missing peer can be remedied by installing it. An installed package
+ * that fails initialization needs a separate operational error.
+ *
+ * @returns The encoder's CommonJS export, loaded only by image consumers.
+ * @throws QrRendererUnavailableError for a missing optional peer.
+ * @throws QrRenderingError if a present backend cannot be initialized.
+ */
+async function loadEncoder() {
     try {
-        // The supported qrcode package exposes its Node API through CommonJS module.exports.
+        import.meta.resolve('qrcode')
+    } catch {
+        throw new QrRendererUnavailableError('Install the optional qrcode package to render PNG images.')
+    }
+    try {
         const backend = await import('qrcode')
         return backend.default
     } catch {
-        // Only diagnose installation on a failed import. A present encoder can fail during
-        // initialization or while loading its own dependencies, before it receives any data.
-        try {
-            import.meta.resolve('qrcode')
-        } catch {
-            throw new QrRendererUnavailableError(
-                'Install the optional qrcode package to render local PNG images.',
-            )
-        }
         throw new QrRenderingError('The local QR encoder could not be initialized.')
     }
 }
 
-/** Render one byte-mode symbol with four modules of quiet zone and error correction level M. */
+/**
+ * Validate a protected payload before loading the optional image backend.
+ *
+ * @param input SDK-owned wrapper for an enrollment or pending operation.
+ * @returns The complete original text after applying the UTF-8 capacity limit.
+ * @throws QrRenderingError for unsupported input from untyped callers.
+ * @throws QrCapacityExceededError when encoding would require multiple symbols.
+ */
+function readPayload(input: QrPayload): string {
+    let text: string
+    if (input instanceof EnrollmentUri) {
+        text = input.reveal()
+    } else if (input instanceof ScanChallenge) {
+        text = input.revealPayload()
+    } else {
+        throw new QrRenderingError('Expected an enrollment URI or a Scan challenge.')
+    }
+    if (Buffer.byteLength(text) > maximumPayloadBytes) {
+        throw new QrCapacityExceededError('The payload cannot fit in a single QR code.')
+    }
+    return text
+}
+
+/**
+ * Render byte-mode symbols locally with medium error correction and a quiet zone.
+ *
+ * The encoder only receives the prepared payload. No temporary files or
+ * network requests are involved in creating the image.
+ */
 export const localRenderer: QrCodeRenderer = Object.freeze({
-    /** Reject overflow before loading the encoder. Never truncate or split a registration. */
+    /**
+     * Convert the original text to bytes only after the backend is available.
+     *
+     * @param input Complete protected enrollment or Scan payload.
+     * @returns PNG bytes independent of the temporary input buffer.
+     * @throws QrRenderingError for a validation, initialization or encoding failure.
+     */
     async renderPng(input: QrPayload): Promise<Uint8Array> {
-        if (!(input instanceof EnrollmentUri) && !(input instanceof ScanChallenge)) {
-            throw new QrRenderingError('Expected an enrollment URI or a Scan challenge.')
-        }
-        const text = input instanceof ScanChallenge ? input.revealPayload() : input.reveal()
-        if (Buffer.byteLength(text) > 2331) {
-            throw new QrCapacityExceededError('The payload cannot fit in a single QR code.')
-        }
-        const qr = await encoder()
+        const text = readPayload(input)
+        const encoder = await loadEncoder()
+        const payload = Buffer.from(text, 'utf8')
         try {
-            return await qr.toBuffer([{ mode: 'byte', data: Buffer.from(text) }], {
+            return await encoder.toBuffer([{ mode: 'byte', data: payload }], {
                 type: 'png',
                 errorCorrectionLevel: 'M',
                 margin: 4,
@@ -60,6 +104,8 @@ export const localRenderer: QrCodeRenderer = Object.freeze({
             })
         } catch {
             throw new QrRenderingError('Local QR rendering failed.')
+        } finally {
+            payload.fill(0)
         }
     },
 })

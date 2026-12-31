@@ -4,7 +4,9 @@ import { test } from 'node:test'
 import { Authenticator, InvalidSecretError, InvalidRecoveryCodeCountError } from '../src/index.js'
 import { referenceSecret } from './fixtures.js'
 
-const factory = Authenticator.secrets()
+const auth = new Authenticator()
+
+const factory = auth.secrets
 for (const size of [16, 17, 18, 19, 20, 21, 31, 32, 33, 63, 64, 127, 128, 255, 256, 512, 1023, 1024]) {
     test(`Base32 round trip at ${size} bytes with canonical padding, lowercase and no padding`, () => {
         const original = Uint8Array.from({ length: size }, (_, index) => (17 * index + size) % 256)
@@ -56,10 +58,10 @@ test('manual setup uses known unpadded RFC key text', () => {
 })
 
 test('diagnostics are redacted even for nested credentials and timed results', () => {
-    const registration = Authenticator.totp().enroll({ issuer: 'Example', accountName: 'demo' })
-    const timed = Authenticator.totp().generate({ secret: registration.secret, unixSeconds: 0 })
-    const backup = Authenticator.recoveryCodes().generate(1)
-    const challenge = Authenticator.scan().forSecurityChange({
+    const registration = auth.totp.enroll({ issuer: 'Example', accountName: 'demo' })
+    const timed = auth.totp.generate({ secret: registration.secret, unixSeconds: 0 })
+    const backup = auth.recovery.generate(1)
+    const challenge = auth.scan.forSecurityChange({
         serviceId: 'demo',
         unixSeconds: 10,
         expiresAt: 11,
@@ -84,7 +86,7 @@ test('diagnostics are redacted even for nested credentials and timed results', (
 
 for (const count of [1, 10, 100]) {
     test(`issue ${count} independent 128-bit recovery codes`, () => {
-        const batch = Authenticator.recoveryCodes().generate(count)
+        const batch = auth.recovery.generate(count)
         assert.ok(Object.isFrozen(batch))
         assert.equal(batch.length, count)
         const values = new Set(batch.map((item) => item.reveal()))
@@ -96,10 +98,16 @@ for (const count of [1, 10, 100]) {
     })
 }
 test('the default recovery batch contains ten values', () => {
-    assert.equal(Authenticator.recoveryCodes().generate().length, 10)
+    assert.equal(auth.recovery.generate().length, 10)
 })
 for (const count of [-1, 0, 0.1, 101, Infinity, NaN]) {
     test(`reject invalid recovery count ${count}`, () => {
-        assert.throws(() => Authenticator.recoveryCodes().generate(count), InvalidRecoveryCodeCountError)
+        assert.throws(() => auth.recovery.generate(count), InvalidRecoveryCodeCountError)
     })
 }
+
+test('key policy uses the length of the owned byte view even if an input shadows its length', () => {
+    const bytes = new Uint8Array(15)
+    Object.defineProperty(bytes, 'byteLength', { value: 20 })
+    assert.throws(() => factory.fromBytes(bytes), InvalidSecretError)
+})

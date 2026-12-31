@@ -1,16 +1,28 @@
 import { InvalidInputError } from '../errors.js'
 
-/** A JavaScript caller can pass primitives or arrays even when the public signature requires an object. */
-export function isRequestObject(value: unknown): boolean {
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
+/**
+ * Identify named request fields before reading any of them.
+ *
+ * A JavaScript caller can omit a request or pass an array even when the
+ * TypeScript signature requires an object. Each resource validates its own fields.
+ *
+ * @param value Unclassified application input.
+ * @returns True if named fields can be read from a non-array object.
+ */
+export function isRequestObject(value: unknown): value is object {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
- * Check the request before destructuring it, keeping errors independent of the submitted data.
- * Domain-specific validators own the fields. A malformed token inside a valid request still counts
- * as an ordinary mismatch and follows the verifier's null or false return contract.
+ * Separate malformed API calls from ordinary verification failures.
+ *
+ * A well-formed request with an incorrect response proceeds to the verifier.
+ * Errors at this boundary omit the input since it can contain secret material.
+ *
+ * @param value Request supplied to a generator, challenge builder or verifier.
+ * @throws InvalidInputError when the request itself is absent or malformed.
  */
-export function requireRequest(value: unknown): void {
+export function requireRequest(value: unknown): asserts value is object {
     if (!isRequestObject(value)) {
         throw new InvalidInputError('Expected a request object.')
     }

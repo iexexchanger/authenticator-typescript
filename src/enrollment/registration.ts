@@ -2,42 +2,65 @@ import { InvalidEnrollmentError } from '../errors.js'
 import { isIdentifier } from '../internal/identifier.js'
 import { counterPosition, type Position } from '../internal/positions.js'
 import { Redacted, SensitiveText } from '../internal/sensitive.js'
-import type { CredentialProfile, HotpProfile, TotpProfile, TextProfile } from '../profiles.js'
-import { validateKey, type SharedSecret } from '../secrets/secret.js'
-import { encodeComponent, maximumUriBytes, normalizeLabel } from './labels.js'
+import type { CredentialProfile } from '../profiles.js'
+import { issueKey, validateKey, type SharedSecret } from '../secrets/secret.js'
+import { measureLink, normalizeDomain, normalizeLabel } from './labels.js'
+import { encodeLink } from './protocol.js'
 
-/** A setup link embeds the complete registration key. Reveal only to a trusted display or renderer. */
+/**
+ * A local setup payload containing a key or an encrypted enrollment frame.
+ *
+ * Only the authorized display or a trusted renderer should receive the
+ * disclosed value. Ordinary inspection inherits the SDK's redaction policy.
+ */
 export class EnrollmentUri extends SensitiveText {
-    /** A setup URI is distinct from a numeric token even when both wrap protected text. */
+    /**
+     * Distinguish setup data from other text credentials in renderer signatures.
+     *
+     * @returns The fixed enrollment discriminator.
+     */
     get kind(): 'enrollment' {
         return 'enrollment'
     }
 }
 
-/** User-visible labels for a new account. Scan uses a service ID instead. */
+/**
+ * Labels selected by the issuer for a new account-based credential.
+ *
+ * The optional hostname is solely for local search. The client performs no
+ * lookup and treats the hostname independently of the issuer's identity.
+ */
 export interface Account {
     readonly issuer: string
     readonly accountName: string
+    readonly searchDomain?: string
 }
 
-/** An imported account may omit its issuer. Only counter-based credentials carry a position. */
-interface AccountFields<Profile extends CredentialProfile, Counter extends bigint | null = null> {
-    readonly profile: Profile
+/**
+ * Connect account profiles to their result fields.
+ *
+ * Imported standard links can omit an issuer. Only HOTP registrations
+ * carry a counter, including the valid starting position of zero.
+ */
+interface AccountFields<Counter extends bigint | null> {
     readonly issuer: string | null
     readonly accountName: string
     readonly serviceId: null
     readonly initialCounter: Counter
 }
 
-/** Each row describes the validated shape. Extra properties of a caller's profile are never retained. */
-export interface EnrollmentFields {
-    readonly totp: AccountFields<TotpProfile>
-    readonly hotp: AccountFields<HotpProfile, bigint>
-    readonly 'mixed-v1': AccountFields<TextProfile<'mixed-v1'>>
-    readonly 'letters-v1': AccountFields<TextProfile<'letters-v1'>>
-    readonly 'ocra-qn08': AccountFields<{ readonly kind: 'ocra-qn08' }>
+/**
+ * Keep resource-specific return types precise after both issuance and import.
+ *
+ * A Scan display label is an exact service identifier. Account-based formats
+ * carry human-readable labels that use the device's normalization rules.
+ */
+type EnrollmentFields = Record<
+    Exclude<CredentialProfile['kind'], 'hotp' | 'scan-v1'>,
+    AccountFields<null>
+> & {
+    readonly hotp: AccountFields<bigint>
     readonly 'scan-v1': {
-        readonly profile: { readonly kind: 'scan-v1' }
         readonly issuer: null
         readonly accountName: null
         readonly serviceId: string
@@ -45,7 +68,48 @@ export interface EnrollmentFields {
     }
 }
 
-/** Exact result of issuance or import, including the normalized identity and original key policy. */
+/**
+ * Carry candidate values from the issuance request or URI reader.
+ *
+ * Explicit absence keeps counter and issuer handling the same for both paths.
+ * The optional hint is validated before any new credential material is issued.
+ */
+interface EnrollmentInput {
+    readonly issuer: string | null
+    readonly label: string
+    readonly initialCounter: Position | null
+    readonly searchDomain: string | undefined
+}
+
+/**
+ * Resolve a starting counter under the selected protocol's rules.
+ *
+ * @param profile Validated settings for this device.
+ * @param initialCounter Caller-supplied position or the decoded URI field.
+ * @returns A usable position for HOTP and null for any other credential.
+ * @throws InvalidEnrollmentError if a required field is absent or misplaced.
+ * @throws InvalidCounterError if a supplied position has no legal successor.
+ */
+function startingPosition(profile: CredentialProfile, initialCounter: Position | null): bigint | null {
+    if (profile.kind === 'hotp') {
+        if (initialCounter === null) {
+            throw new InvalidEnrollmentError('HOTP enrollment requires a starting counter.')
+        }
+        return counterPosition(initialCounter, true)
+    }
+    if (initialCounter !== null) {
+        throw new InvalidEnrollmentError('Only HOTP can carry a starting counter.')
+    }
+    return null
+}
+
+/**
+ * Return a frozen registration whose URI, key and profile describe one credential.
+ *
+ * The application retains the same protected key throughout confirmation.
+ * A generic import preserves the encoded policy. A bound import retains the
+ * complete trusted policy, including restrictions absent from the wire format.
+ */
 export class Enrollment<P extends CredentialProfile = CredentialProfile> extends Redacted {
     readonly profile: P
     readonly secret: SharedSecret
@@ -53,85 +117,42 @@ export class Enrollment<P extends CredentialProfile = CredentialProfile> extends
     readonly accountName: EnrollmentFields[P['kind']]['accountName']
     readonly serviceId: EnrollmentFields[P['kind']]['serviceId']
     readonly initialCounter: EnrollmentFields[P['kind']]['initialCounter']
+    readonly searchDomain: string | null
     readonly uri: EnrollmentUri
 
-    /** Enforce the same key, identity and position rules on both enrollment paths. */
-    constructor(
-        profile: P,
-        secret: SharedSecret,
-        issuer: string | null,
-        label: string,
-        initialCounter: Position | null,
-    ) {
+    /**
+     * Apply the same validation rules to local and imported registrations.
+     *
+     * @param profile Immutable issuer settings or the validated wire profile.
+     * @param input Labels, optional hostname and starting counter.
+     * @param key The original credential or an explicit request for a fresh key.
+     * @throws InvalidEnrollmentError for incompatible identity fields or an oversized URI.
+     * @throws InvalidSecretError if the original key violates the selected policy.
+     * @throws CodeGenerationError when a new registration cannot obtain randomness.
+     */
+    constructor(profile: P, input: EnrollmentInput, key: SharedSecret | 'issue') {
         super()
-        validateKey(secret, profile)
         this.profile = profile
-        this.secret = secret
-        if (profile.kind === 'hotp') {
-            if (initialCounter === null) {
-                throw new InvalidEnrollmentError('HOTP needs an initial counter.')
-            }
-            this.initialCounter = counterPosition(initialCounter, true)
-        } else {
-            if (initialCounter !== null) {
-                throw new InvalidEnrollmentError('Only HOTP has an initial counter.')
-            }
-            this.initialCounter = null
-        }
-
+        this.initialCounter = startingPosition(profile, input.initialCounter)
+        this.searchDomain = normalizeDomain(input.searchDomain)
         if (profile.kind === 'scan-v1') {
-            if (issuer !== null || !isIdentifier(label)) {
-                throw new InvalidEnrollmentError('Scan requires a service ID without an issuer.')
+            if (input.issuer !== null || !isIdentifier(input.label)) {
+                throw new InvalidEnrollmentError('Scan requires a service identifier without an issuer.')
             }
+            this.serviceId = input.label
             this.issuer = null
             this.accountName = null
-            this.serviceId = label
         } else {
-            this.issuer = issuer === null ? null : normalizeLabel(issuer)
-            this.accountName = normalizeLabel(label)
             this.serviceId = null
+            this.issuer = input.issuer === null ? null : normalizeLabel(input.issuer)
+            this.accountName = normalizeLabel(input.label)
         }
-        this.uri = encodeRegistration(this)
+
+        this.secret = key === 'issue' ? issueKey(profile) : key
+        validateKey(this.secret, profile)
+        const link = encodeLink(this)
+        measureLink(link)
+        this.uri = new EnrollmentUri(link)
         Object.freeze(this)
     }
-}
-
-/** Use a stable field order so that PHP and TypeScript produce byte-identical canonical links. */
-function encodeRegistration(registration: Enrollment): EnrollmentUri {
-    const { profile, issuer, secret, accountName, serviceId, initialCounter } = registration
-    const name = accountName ?? serviceId
-    if (name === null) {
-        throw new InvalidEnrollmentError('Missing registration label.')
-    }
-    let label = encodeComponent(name)
-    const fields = ['secret=' + secret.revealBase32()]
-    if (issuer !== null) {
-        const encoded = encodeComponent(issuer)
-        label = encoded + ':' + label
-        fields.push('issuer=' + encoded)
-    }
-    let scheme = 'iexauth://'
-    switch (profile.kind) {
-        case 'totp':
-            scheme = 'otpauth://'
-            fields.push(
-                'algorithm=' + profile.algorithm,
-                'digits=' + profile.digits,
-                'period=' + profile.periodSeconds,
-            )
-            break
-        case 'hotp':
-            scheme = 'otpauth://'
-            fields.push('algorithm=SHA1', 'digits=' + profile.digits, 'counter=' + initialCounter)
-            break
-        case 'mixed-v1':
-        case 'letters-v1':
-            fields.push('digits=' + profile.length)
-            break
-    }
-    const uri = scheme + profile.kind + '/' + label + '?' + fields.join('&')
-    if (uri.length > maximumUriBytes) {
-        throw new InvalidEnrollmentError('Encoded enrollment URI exceeds the size limit.')
-    }
-    return new EnrollmentUri(uri)
 }

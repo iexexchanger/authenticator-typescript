@@ -1,8 +1,22 @@
 import { Authenticator } from '../src/index.js'
 
-const codes = Authenticator.recoveryCodes().generate(10)
-if (codes.length !== 10) {
-    throw new Error('Unexpected recovery batch size.')
+const auth = new Authenticator()
+
+/*
+ * Confirm the account owner before requesting a replacement batch.
+ * Another call creates different codes, so a page refresh must obey
+ * the same replacement policy as any other issuance.
+ */
+const batchSize = 10
+const codes = auth.recovery.generate(batchSize)
+
+if (codes.length !== batchSize) {
+    throw new Error('Incomplete recovery batch.')
 }
-// Only a trusted presentation layer should call reveal() on individual values.
-console.log('Recovery codes created', codes.length)
+
+/*
+ * Reveal values only for protected delivery to the owner. The application
+ * saves verification material, retires the old batch and consumes each
+ * code at most once. The example exposes only the batch size.
+ */
+console.log('Prepared %d recovery codes for secure delivery.', codes.length)

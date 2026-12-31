@@ -1,4 +1,4 @@
-export { Authenticator } from './authenticator.js'
+export { Authenticator, type AuthenticatorOptions, type CredentialResources } from './authenticator.js'
 export { TotpProfile } from './profiles.js'
 export type {
     CodeWidth,
@@ -22,7 +22,7 @@ export type {
     CounterMatch,
     CounterBasedCodeVerifier,
     Hotp,
-} from './otp/hotp.js'
+} from './resources/hotp.js'
 export type {
     TimedCodes,
     TimeBasedCodeVerifier,
@@ -31,9 +31,9 @@ export type {
     TimeStepWindow,
     TimeStepMatch,
     TimedCode,
-} from './otp/timed.js'
-export type { Ocra, OcraVerification } from './challenges/ocra.js'
-export type { ScanContext, ScanChallenge } from './challenges/scan-protocol.js'
+} from './resources/timed.js'
+export type { Ocra, OcraVerification } from './resources/ocra.js'
+export type { ScanContext, ScanChallenge } from './internal/scan-protocol.js'
 export type {
     Scan,
     Transfer,
@@ -43,5 +43,6 @@ export type {
     PayoutChange,
     SecurityChange,
     ScanVerification,
-} from './challenges/scan.js'
+} from './resources/scan.js'
 export type { QrCodeRenderer, QrPayload } from './qr/renderer.js'
+export type { EncryptedEnrollment } from './enrollment/encrypted.js'

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
+import { syncBuiltinESMExports } from 'node:module'
 import { test } from 'node:test'
 import {
     Authenticator,
@@ -7,13 +9,16 @@ import {
     InvalidCounterError,
     InvalidTimeError,
     CounterExhaustedError,
+    CodeGenerationError,
     TimeOverflowError,
     InvalidSecretError,
 } from '../src/index.js'
 import { referenceSecret } from './fixtures.js'
 
+const auth = new Authenticator()
+
 const maximum = 9223372036854775807n
-const compatible = Authenticator.totp(TotpProfile.compatible())
+const compatible = auth.forProfile(TotpProfile.compatible())
 
 for (const [index, invalid] of [
     -1,
@@ -26,7 +31,7 @@ for (const [index, invalid] of [
 ].entries()) {
     test(`reject non-integral and out-of-domain position ${index + 1} at every boundary`, () => {
         const secret = referenceSecret(20)
-        const hotp = Authenticator.hotp()
+        const hotp = auth.hotp
         assert.throws(() => hotp.generate({ secret, counter: invalid }), InvalidCounterError)
         assert.throws(
             () => hotp.verify({ secret, expectedCounter: invalid, code: '755224' }),
@@ -51,12 +56,15 @@ for (const periodSeconds of [0, -1, 1.5, 4294967296, Infinity, NaN]) {
 
 test('bind an immutable copy of the issuer settings', () => {
     const settings = { ...TotpProfile.compatible() }
-    const totp = Authenticator.totp(settings)
+    const totp = new Authenticator({ totp: settings }).totp
     settings.periodSeconds = 45
     assert.equal(totp.profile.periodSeconds, 30)
     assert.ok(Object.isFrozen(totp))
     assert.ok(Object.isFrozen(totp.profile))
-    assert.throws(() => Authenticator.totp({ ...settings, requiresIexKey: true }), InvalidProfileError)
+    assert.throws(
+        () => new Authenticator({ totp: { ...settings, requiresIexKey: true } }),
+        InvalidProfileError,
+    )
 })
 
 test('step zero, exclusive expiry, replay and repeated calls use distinct state', () => {
@@ -113,9 +121,9 @@ for (const value of [-1, 2.5, 3, NaN, Infinity]) {
 }
 
 test('the last complete second can be matched while its successor has no valid expiry', () => {
-    const module = Authenticator.totp(
-        TotpProfile.custom({ algorithm: 'SHA512', digits: 7, periodSeconds: 1 }),
-    )
+    const module = new Authenticator({
+        totp: TotpProfile.custom({ algorithm: 'SHA512', digits: 7, periodSeconds: 1 }),
+    }).totp
     const input = { secret: referenceSecret(), unixSeconds: maximum - 1n }
     const frame = module.generate(input)
     assert.equal(frame.expiresAt, maximum)
@@ -130,12 +138,12 @@ for (const code of ['', '75522', '755224 ', '755224\n', '７５５２２４', '7
     test(`reject malformed or mismatched numeric token ${JSON.stringify(code)}`, () => {
         const secret = referenceSecret(20)
         assert.equal(compatible.verify({ secret, code, unixSeconds: 0 }), null)
-        assert.equal(Authenticator.hotp().verify({ secret, code, expectedCounter: 0 }), null)
+        assert.equal(auth.hotp.verify({ secret, code, expectedCounter: 0 }), null)
     })
 }
 
 test('HOTP resynchronizes from the matched counter, never the search start', () => {
-    const module = Authenticator.hotp()
+    const module = auth.hotp
     const request = { secret: referenceSecret(20), code: '254676', expectedCounter: 3 }
     assert.equal(module.verify({ ...request, lookAhead: 1 }), null)
     const match = module.verify({ ...request, lookAhead: 2 })
@@ -145,7 +153,7 @@ test('HOTP resynchronizes from the matched counter, never the search start', () 
 })
 
 test('HOTP clips look-ahead at the last consumable position', () => {
-    const module = Authenticator.hotp(8)
+    const module = new Authenticator({ hotpDigits: 8 }).hotp
     const secret = referenceSecret(20)
     const counter = maximum - 1n
     const code = module.generate({ secret, counter }).reveal()
@@ -163,7 +171,7 @@ for (const lookAhead of [-1, 1.25, 11, NaN, Infinity]) {
     test(`invalid lookAhead ${lookAhead} raises an error even for wrong-length input`, () => {
         assert.throws(
             () =>
-                Authenticator.hotp().verify({
+                auth.hotp.verify({
                     secret: referenceSecret(20),
                     code: '',
                     expectedCounter: 0,
@@ -176,17 +184,92 @@ for (const lookAhead of [-1, 1.25, 11, NaN, Infinity]) {
 
 test('one key cannot silently move between incompatible profiles', () => {
     const secret = referenceSecret(20)
-    for (const module of [Authenticator.totp(), Authenticator.mixedCodes(), Authenticator.letterCodes()]) {
+    for (const module of [auth.totp, auth.mixed, auth.letters]) {
         assert.throws(() => module.generate({ secret, unixSeconds: 0 }), InvalidSecretError)
         assert.throws(() => module.verify({ secret, unixSeconds: 0, code: '' }), InvalidSecretError)
     }
     assert.throws(
         () =>
-            Authenticator.ocra().verify({
+            auth.ocra.verify({
                 secret: referenceSecret(),
                 question: '00000000',
                 response: '237653',
             }),
         InvalidSecretError,
     )
+})
+
+test('importing a known TOTP profile captures the discriminant once', () => {
+    let reads = 0
+    const profile = {
+        ...TotpProfile.compatible(),
+        get kind(): 'totp' {
+            reads += 1
+            return 'totp'
+        },
+    }
+    const uri = 'otpauth://totp/Test:demo?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Test'
+    const registration = auth.forProfile(profile).import(uri)
+
+    assert.equal(reads, 1)
+    assert.deepEqual(registration.profile, TotpProfile.compatible())
+})
+
+test('a match in the first position still evaluates every permitted event and interval', (context) => {
+    const secret = referenceSecret(20)
+    const code = '755224'
+    const provider = context.mock.method(crypto, 'createHmac')
+    syncBuiltinESMExports()
+
+    try {
+        const timed = compatible.verify({
+            secret,
+            code,
+            unixSeconds: 60,
+            window: { pastSteps: 2, futureSteps: 2 },
+        })
+        assert.equal(timed?.matchedStep, 0n)
+        assert.equal(provider.mock.callCount(), 5)
+
+        provider.mock.resetCalls()
+        const counter = auth.hotp.verify({ secret, code, expectedCounter: 0, lookAhead: 10 })
+        assert.equal(counter?.nextCounter, 1n)
+        assert.equal(provider.mock.callCount(), 11)
+    } finally {
+        context.mock.restoreAll()
+        syncBuiltinESMExports()
+    }
+})
+
+test('a terminal HOTP value may be generated but never accepted through look-ahead', () => {
+    const secret = referenceSecret(20)
+    const match = auth.hotp.verify({
+        secret,
+        code: '181742',
+        expectedCounter: maximum - 1n,
+        lookAhead: 10,
+    })
+    assert.equal(match, null)
+})
+
+test('a TOTP default rejects a differently tagged but otherwise valid credential', () => {
+    const settings = { totp: { kind: 'hotp', digits: 6 } }
+    assert.throws(() => Reflect.construct(Authenticator, [settings]), InvalidProfileError)
+})
+
+test('a text profile stops after 64 unsuccessful candidate digests', (context) => {
+    const input = { secret: referenceSecret(), unixSeconds: 59 }
+    const provider = context.mock.method(crypto.Hmac.prototype, 'digest', () => Buffer.alloc(32, 255))
+
+    try {
+        for (const resource of [auth.letters, auth.mixed]) {
+            provider.mock.resetCalls()
+            assert.throws(() => resource.generate(input), CodeGenerationError)
+            assert.equal(provider.mock.callCount(), 64)
+        }
+    } finally {
+        context.mock.restoreAll()
+    }
+
+    assert.equal(auth.letters.generate(input).timeStep, 1n)
 })

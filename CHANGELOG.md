@@ -1,11 +1,22 @@
-# Changelog
+# Release notes
 
-## 0.1.0 — 2026-12-12
+## 2.0.0 · Release candidate
 
-Initial private release for Node.js 24 and newer.
+This is a breaking API change from TypeScript 0.1.x. Existing device keys and wire formats remain usable with their original settings. Changing the SDK alone does not require users to enroll again.
 
-- Add one typed entry point for TOTP, HOTP, mixed-v1, letters-v1, OCRA and Scan.
-- Narrow account, service and counter fields when a profile is known during enrollment or import.
-- Preserve exact signed 64-bit protocol positions and reject rounded JavaScript inputs.
-- Support canonical registration links, bounded batch import, recovery codes and optional local PNG rendering.
-- Provide ten examples, pinned interoperability vectors, standalone coverage checks, a PHP comparison and a clean installation test.
+### Application changes
+
+1. Construct `new Authenticator()` once per issuer configuration. Use `AuthenticatorOptions` to set issuance defaults or supply a trusted local renderer.
+2. Read the six named credential resources directly. For different saved policies in one worker, select a resource with `forProfile(profile)`. Static selectors and compatibility methods are unavailable.
+3. Issue with `enroll`, restore known devices with `import`, and check submissions with `verify`. Use `enrollment.parse` and `enrollment.parseBatch` only to inspect unclassified links. Both reject extra policy arguments.
+4. Retain the current position and challenge state outside the SDK. Keep submitted values as strings. Read steps, counters and timestamps as `bigint`. Pass a whole `number` only within the safe integer range.
+
+### Implementation and distribution
+
+- Validate search hints with strict whole-host IDNA checks on both issuance and import. The bundled manifest installs `tr46`, which loads on the first search hint.
+- Keep Node-specific implementation details out of the root declarations. Test a minimal consumer before enabling Node types for the examples.
+- Separated protocol settings, URI interpretation, bounded candidate searches, matching decisions and optional image rendering.
+- Added `searchDomain` for all six registration formats and optional encrypted setup through `@noble/ciphers`. The package uses a single typed root export for Node.js 24.
+- Added isolated consumer checks for installed release contents, executable README programs and optional provider behavior. Production archives exclude development settings, tooling, source tests, local overrides and dependency locks.
+
+The [quickstart](README.md) and [acceptance rules](SECURITY.md) cover the current caller contract.

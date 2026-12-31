@@ -1,126 +1,157 @@
-import { Ocra } from './challenges/ocra.js'
-import { Scan } from './challenges/scan.js'
-import { enrollmentUris } from './enrollment/parser.js'
-import { QrRenderingError } from './errors.js'
-import { Hotp } from './otp/hotp.js'
-import { TimedCodes } from './otp/timed.js'
-import { codeWidth, copyTotp, TotpProfile, type CodeWidth, type TextProfile } from './profiles.js'
+import { enrollmentLinks } from './enrollment/parser.js'
+import { InvalidProfileError, QrRenderingError } from './errors.js'
+import { isRequestObject } from './internal/input.js'
+import {
+    copyProfile,
+    copyTotp,
+    TotpProfile,
+    type CodeWidth,
+    type CredentialProfile,
+    type TextProfile,
+} from './profiles.js'
 import { localRenderer, type QrCodeRenderer } from './qr/renderer.js'
-import { recoveryCodes, secrets } from './secrets/secret.js'
+import { Hotp } from './resources/hotp.js'
+import { Ocra } from './resources/ocra.js'
+import { Scan } from './resources/scan.js'
+import { TimedCodes } from './resources/timed.js'
+import { recoveryCodes } from './secrets/recovery.js'
+import { secrets } from './secrets/secret.js'
 
 /**
- * Single entry point for offline enrollment and verification. Modules capture immutable settings only.
- * The host owns trusted time, key storage, replay state and authorization decisions.
+ * Issuance policy and the optional local image provider for one application.
+ *
+ * Defaults apply to the named resources. Keep the original profile of a registered
+ * device together with its key and replay state, outside these reusable settings.
  */
-export const Authenticator = Object.freeze({
-    /**
-     * Use the iEX preset for new credentials. Pass the stored profile for existing devices.
-     *
-     * The default uses SHA-256, eight digits, 30 seconds and a 32-byte key.
-     *
-     * @param profile Preset or issuer settings selected through TotpProfile.custom.
-     * @returns A reusable module that never retains keys or acceptance history.
-     * @throws InvalidProfileError if the selected settings or key policy are inconsistent.
-     */
-    totp(profile: TotpProfile = TotpProfile.iex()): TimedCodes<TotpProfile> {
-        return new TimedCodes(copyTotp(profile))
-    },
+export interface AuthenticatorOptions {
+    readonly totp?: TotpProfile
+    readonly hotpDigits?: CodeWidth
+    readonly mixedLength?: CodeWidth
+    readonly letterLength?: CodeWidth
+    readonly qrRenderer?: QrCodeRenderer
+}
 
-    /**
-     * Create an RFC 4226 verifier. The caller supplies the expected counter for every attempt.
-     *
-     * @param digits Fixed width including leading zeroes. Defaults to six.
-     * @returns A module reporting both the matching position and its exact successor.
-     * @throws InvalidProfileError if the width is outside the supported range.
-     */
-    hotp(digits: CodeWidth = 6): Hotp {
-        return new Hotp(digits)
-    },
+/**
+ * Connect each enrollment authority to the operations that make sense for that device.
+ *
+ * Selecting a counter profile exposes a counter input. A Scan profile exposes the
+ * action builders. Indexing by kind preserves that distinction in consumer code.
+ */
+export interface CredentialResources {
+    readonly totp: TimedCodes<TotpProfile>
+    readonly hotp: Hotp
+    readonly 'mixed-v1': TimedCodes<TextProfile<'mixed-v1'>>
+    readonly 'letters-v1': TimedCodes<TextProfile<'letters-v1'>>
+    readonly 'ocra-qn08': Ocra
+    readonly 'scan-v1': Scan
+}
 
-    /**
-     * Configure mixed-v1 using the exact enrolled width, including both letters and digits.
-     *
-     * @param length Display width, authenticated as part of every calculation.
-     * @returns A 30-second verifier for mixed codes with a fixed 32-byte key.
-     * @throws InvalidProfileError unless the length is six, seven or eight.
-     */
-    mixedCodes(length: CodeWidth = 8): TimedCodes<TextProfile<'mixed-v1'>> {
-        return new TimedCodes({ kind: 'mixed-v1', length: codeWidth(length) })
-    },
+const optionNames = new Set<keyof AuthenticatorOptions>([
+    'totp',
+    'hotpDigits',
+    'mixedLength',
+    'letterLength',
+    'qrRenderer',
+])
 
-    /**
-     * Select the uppercase letters-v1 protocol with its own HMAC domain.
-     *
-     * @param length Number of ASCII letters displayed by the enrolled device.
-     * @returns A 30-second verifier that compares exact, case-sensitive text.
-     * @throws InvalidProfileError unless the length is six, seven or eight.
-     */
-    letterCodes(length: CodeWidth = 8): TimedCodes<TextProfile<'letters-v1'>> {
-        return new TimedCodes({ kind: 'letters-v1', length: codeWidth(length) })
-    },
-
-    /**
-     * Verify an answer to a caller-owned eight-digit OCRA question.
-     *
-     * @returns A module for OCRA-1:HOTP-SHA1-6:QN08. The caller keeps the original
-     * question, enforces its lifetime and atomically consumes a successful answer.
-     */
-    ocra(): Ocra {
-        return new Ocra()
-    },
-
-    /**
-     * Issue and compare operation-bound Scan challenges with a caller-supplied deadline.
-     *
-     * @returns A module supporting five operation types. Preserve the payload and
-     * bind it to the intended user before displaying the challenge.
-     */
-    scan(): Scan {
-        return new Scan()
-    },
-
-    /**
-     * Import a key with an explicit byte or Base32 representation.
-     *
-     * @returns An importer for Uint8Array values and canonical manual keys.
-     * Use the selected module's generateSecret method for issuance.
-     */
-    secrets(): typeof secrets {
-        return secrets
-    },
-
-    /**
-     * Inspect unclassified registration links or validate an entire batch before accepting any entry.
-     *
-     * @returns A parser for otpauth and iexauth links. Authenticate the issuer
-     * independently before trusting a user-supplied registration.
-     */
-    enrollmentUris(): typeof enrollmentUris {
-        return enrollmentUris
-    },
-
-    /**
-     * Issue a bounded collection of independently generated backup values.
-     *
-     * @returns A generator that allows explicit disclosure of each value. The caller
-     * manages storage, one-time redemption and invalidation of previous batches.
-     */
-    recoveryCodes(): typeof recoveryCodes {
-        return recoveryCodes
-    },
-
-    /**
-     * Use a trusted custom renderer for this call or lazily load the local PNG backend.
-     *
-     * @param renderer Local implementation permitted to see the complete payload.
-     * @returns The supplied renderer or the built-in PNG encoder. The selection is
-     * local to this call and has no effect on a subsequent request.
-     * @throws QrRenderingError when a custom renderer has no callable renderPng method.
-     */
-    qr(renderer: QrCodeRenderer = localRenderer): QrCodeRenderer {
-        if (typeof renderer?.renderPng !== 'function') {
-            throw new QrRenderingError('Expected a QR renderer with a renderPng method.')
+/**
+ * Fail during configuration when JavaScript passes a misspelled or unrelated setting.
+ *
+ * A typo in an output width could silently issue registrations using a different
+ * policy. Check names without reading any property values or repeating getters.
+ *
+ * @param options Candidate client settings from the application boundary.
+ * @throws InvalidProfileError for malformed settings or unrecognized names.
+ */
+function validateOptions(options: AuthenticatorOptions): void {
+    if (!isRequestObject(options)) {
+        throw new InvalidProfileError('Expected an object with issuer settings.')
+    }
+    const names: ReadonlySet<string> = optionNames
+    for (const name of Object.keys(options)) {
+        if (!names.has(name)) {
+            throw new InvalidProfileError('Unknown authenticator setting.')
         }
-        return renderer
-    },
-})
+    }
+}
+
+/**
+ * Create one immutable entry point for enrollment, verification and operation approval.
+ *
+ * Reuse the client or pass an individual verifier to a handler. No device key, clock
+ * or acceptance state belongs to the client. The host must consume a successful match
+ * in its own durable state before granting access.
+ */
+export class Authenticator {
+    readonly totp: CredentialResources['totp']
+    readonly hotp: Hotp
+    readonly mixed: CredentialResources['mixed-v1']
+    readonly letters: CredentialResources['letters-v1']
+    readonly ocra = new Ocra()
+    readonly scan = new Scan()
+    readonly secrets = secrets
+    readonly enrollment = enrollmentLinks
+    readonly recovery = recoveryCodes
+    readonly qr: QrCodeRenderer
+
+    /**
+     * Take a snapshot of the selected defaults and validate optional provider shape.
+     *
+     * Provider code for PNG rendering and encrypted setup loads only on demand.
+     * A custom renderer receives complete setup or operation data and must be trusted.
+     *
+     * @param options Issuer defaults. Omit for strict iEX TOTP and six-digit HOTP.
+     * @throws InvalidProfileError for malformed options or unsupported profiles.
+     * @throws QrRenderingError if the selected renderer cannot produce PNG data.
+     */
+    constructor(options: AuthenticatorOptions = {}) {
+        validateOptions(options)
+        const {
+            totp = TotpProfile.iex(),
+            hotpDigits = 6,
+            mixedLength = 8,
+            letterLength = 8,
+            qrRenderer = localRenderer,
+        } = options
+        if (typeof qrRenderer?.renderPng !== 'function') {
+            throw new QrRenderingError('Expected a local renderer with a renderPng method.')
+        }
+
+        this.totp = new TimedCodes(copyTotp(totp))
+        this.hotp = this.forProfile({ kind: 'hotp', digits: hotpDigits })
+        this.mixed = this.forProfile({ kind: 'mixed-v1', length: mixedLength })
+        this.letters = this.forProfile({ kind: 'letters-v1', length: letterLength })
+        this.qr = qrRenderer
+        Object.freeze(this)
+    }
+
+    /**
+     * Select the resource for a trusted device record without changing the issuance defaults.
+     *
+     * The profile must come from authenticated application state. A setup link alone
+     * cannot prove which issuer or key policy applies. Variable settings are copied
+     * into an independent resource. Fixed challenge suites can reuse the client instance.
+     *
+     * @param profile Complete settings recorded when this credential was enabled.
+     * @returns The exact module for that profile with no retained device or replay state.
+     * @throws InvalidProfileError for an unknown protocol or inconsistent issuer settings.
+     */
+    forProfile<P extends CredentialProfile>(profile: P): CredentialResources[P['kind']]
+    forProfile(profile: CredentialProfile): CredentialResources[CredentialProfile['kind']] {
+        const policy = copyProfile(profile)
+        switch (policy.kind) {
+            case 'totp':
+                return new TimedCodes(policy)
+            case 'hotp':
+                return new Hotp(policy.digits)
+            case 'mixed-v1':
+                return new TimedCodes({ kind: 'mixed-v1', length: policy.length })
+            case 'letters-v1':
+                return new TimedCodes({ kind: 'letters-v1', length: policy.length })
+            case 'ocra-qn08':
+                return this.ocra
+            case 'scan-v1':
+                return this.scan
+        }
+    }
+}

@@ -4,172 +4,264 @@ import { createHash } from 'node:crypto'
 import {
     copyFileSync,
     existsSync,
+    lstatSync,
     mkdirSync,
     mkdtempSync,
     readdirSync,
     readFileSync,
+    realpathSync,
     rmSync,
+    symlinkSync,
     writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, sep } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 
 const root = join(import.meta.dirname, '..')
-const output = join(root, 'artifacts')
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-const packageName = manifest.name
-const archiveName = packageName.slice(1).replace('/', '-') + '-' + manifest.version + '.tgz'
-const sandbox = mkdtempSync(join(tmpdir(), 'iex-auth-consumer-'))
+const archiveName = manifest.name.slice(1).replace('/', '-') + '-' + manifest.version + '.tgz'
+const sandbox = mkdtempSync(join(tmpdir(), 'iex-auth-release-'))
+const staging = join(sandbox, 'package')
+const consumer = join(sandbox, 'consumer')
 const tarball = join(sandbox, archiveName)
+const installed = join(consumer, 'node_modules', manifest.name)
 
-/** Derive the allowlist from the source files so stale output and missing declarations both fail. */
-function expectedFiles() {
-    const names = [
-        'package.json',
-        'README.md',
-        'ARCHITECTURE.md',
-        'CHANGELOG.md',
-        'SECURITY.md',
-        'docs/quickstart.ru.md',
+/**
+ * Choose the fields applications need to resolve the SDK and its optional
+ * integrations. Release metadata must never inherit lifecycle scripts or
+ * the checkout's compiler, test dependencies and local package settings.
+ *
+ * @returns The complete manifest used by npm in the isolated release directory.
+ */
+function runtimeManifest() {
+    assert.equal(manifest.private, true)
+    assert.deepEqual(Object.keys(manifest.dependencies), ['tr46'])
+    assert.deepEqual(manifest.optionalDependencies ?? {}, {})
+    assert.deepEqual(Object.keys(manifest.exports), ['.'])
+    assert.deepEqual(Object.keys(manifest.peerDependencies).sort(), ['@noble/ciphers', 'qrcode'])
+    assert.deepEqual(manifest.peerDependenciesMeta, {
+        '@noble/ciphers': { optional: true },
+        qrcode: { optional: true },
+    })
+
+    const keys = [
+        'name',
+        'version',
+        'private',
+        'description',
+        'license',
+        'repository',
+        'homepage',
+        'type',
+        'types',
+        'exports',
+        'engines',
+        'sideEffects',
+        'dependencies',
+        'peerDependencies',
+        'peerDependenciesMeta',
     ]
-    const src = join(root, 'src')
-    for (const entry of readdirSync(src, { recursive: true, withFileTypes: true })) {
+    return Object.fromEntries(
+        keys.filter((key) => Object.hasOwn(manifest, key)).map((key) => [key, manifest[key]]),
+    )
+}
+
+/**
+ * Each reviewed TypeScript source supplies exactly one executable module
+ * and one declaration file. Deriving paths from source keeps stale output,
+ * source maps, hidden directories and uncompiled files out of the release.
+ *
+ * @returns Sorted paths relative to the install root, including the four guides.
+ */
+function distributionFiles() {
+    const files = ['README.md', 'ARCHITECTURE.md', 'CHANGELOG.md', 'SECURITY.md']
+    const source = join(root, 'src')
+    for (const entry of readdirSync(source, { recursive: true, withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith('.ts')) {
             continue
         }
-        const sourcePath = relative(src, join(entry.parentPath, entry.name)).split(sep).join('/')
-        const stem = 'dist/' + sourcePath.slice(0, -3)
-        names.push(stem + '.js', stem + '.d.ts')
+        const name = relative(source, join(entry.parentPath, entry.name)).split(sep).join('/')
+        if (!/^(?:[a-z][a-z0-9-]*\/)*[a-z][a-z0-9-]*\.ts$/u.test(name)) {
+            continue
+        }
+        const stem = 'dist/' + name.slice(0, -3)
+        files.push(stem + '.js', stem + '.d.ts')
     }
-    return names.sort()
+    return files.sort()
 }
 
-/** Verify the actual published file set before installing from the archive. */
-function checkContents() {
-    const files = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' }).trim().split('\n')
-    const expected = expectedFiles().map((file) => 'package/' + file)
-    assert.deepEqual(files.sort(), expected)
-    return files.length
+/**
+ * Stage only known distribution files. Compare every entry name in the actual
+ * tarball before installation, including duplicate names and any additions
+ * made by the packer. The checkout can contain arbitrary local build debris.
+ *
+ * @param {string[]} files Paths chosen by the distribution policy.
+ */
+function buildArchive(files) {
+    mkdirSync(staging)
+    writeFileSync(join(staging, 'package.json'), JSON.stringify(runtimeManifest(), null, 4) + '\n')
+    for (const name of files) {
+        const source = join(root, name)
+        assert.ok(lstatSync(source).isFile(), 'Expected a regular file at ' + name)
+        assert.equal(realpathSync(source), source, 'Unexpected symbolic link in ' + name)
+        const target = join(staging, name)
+        mkdirSync(dirname(target), { recursive: true })
+        copyFileSync(source, target)
+    }
+    execFileSync('npm', ['pack', '--offline', '--ignore-scripts', '--pack-destination', sandbox], {
+        cwd: staging,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const inventory = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' }).trim().split('\n')
+    const expected = [...files, 'package.json'].map((name) => 'package/' + name)
+    assert.deepEqual(inventory.sort(), expected.sort())
 }
 
-/** Compile every documented TypeScript fragment in isolation against the archive's declarations. */
-function extractDocumentation() {
-    let count = 0
-    for (const name of ['README.md', 'docs/quickstart.ru.md']) {
-        const content = readFileSync(join(sandbox, 'node_modules', packageName, name), 'utf8')
-        const snippets = content.matchAll(/^```ts\n([\s\S]+?)^```$/gm)
-        for (const snippet of snippets) {
-            count++
-            writeFileSync(join(sandbox, 'guide-' + count + '.ts'), snippet[1])
+/**
+ * Simulate a new Node application with the archive and its declared dependencies.
+ * Check all installed bytes and both optional peers before adding any
+ * compiler types, so workspace dependencies cannot mask a broken release.
+ *
+ * @param {string[]} files Paths to verify against the compiled checkout.
+ */
+function installArchive(files) {
+    mkdirSync(consumer)
+    const application = {
+        name: 'local-sdk-consumer',
+        packageManager: manifest.packageManager,
+        private: true,
+        type: 'module',
+        dependencies: { [manifest.name]: 'file:../' + archiveName },
+    }
+    writeFileSync(join(consumer, 'package.json'), JSON.stringify(application))
+    execFileSync('pnpm', ['install', '--offline', '--ignore-scripts', '--no-lockfile'], {
+        cwd: consumer,
+        stdio: 'inherit',
+    })
+    for (const name of [...files, 'package.json']) {
+        const bytes = readFileSync(join(installed, name))
+        const expected = join(name === 'package.json' ? staging : root, name)
+        assert.ok(bytes.equals(readFileSync(expected)), 'Installed bytes differ for ' + name)
+        assert.ok(!bytes.includes(root), 'Machine-specific path in ' + name)
+    }
+    for (const peer of Object.keys(manifest.peerDependencies)) {
+        assert.ok(
+            !existsSync(join(consumer, 'node_modules', peer)),
+            'Unexpected peer installation: ' + peer,
+        )
+    }
+}
+
+/**
+ * Expose one development dependency to the temporary application at a time.
+ * Each link points at the resolved package directory so pnpm's own transitive
+ * dependency graph stays intact, without linking the complete node_modules tree.
+ *
+ * @param {string} name Package to expose during this stage of the consumer test.
+ */
+function linkDependency(name) {
+    const destination = join(consumer, 'node_modules', name)
+    mkdirSync(dirname(destination), { recursive: true })
+    symlinkSync(realpathSync(join(root, 'node_modules', name)), destination, 'junction')
+}
+
+/**
+ * Compile the README code blocks and every example against the installed
+ * declarations. Provide only Node's type definitions, leaving DOM and optional
+ * peer types unavailable to catch accidental public declaration dependencies.
+ *
+ * @returns The number of independent quickstart programs compiled.
+ */
+function compileConsumer() {
+    const guide = readFileSync(join(installed, 'README.md'), 'utf8')
+    const snippets = [...guide.matchAll(/^```(?:ts|typescript)\n([\s\S]+?)^```$/gm)]
+    assert.ok(snippets.length > 0, 'The README must include a runnable TypeScript example.')
+    for (const [index, snippet] of snippets.entries()) {
+        writeFileSync(join(consumer, 'guide-' + index + '.ts'), snippet[1])
+    }
+    for (const name of readdirSync(join(root, 'examples'))) {
+        if (name.endsWith('.ts')) {
+            const example = readFileSync(join(root, 'examples', name), 'utf8')
+            writeFileSync(join(consumer, name), example.replaceAll('../src/index.js', manifest.name))
         }
     }
-    assert.equal(count, 5, 'Review runnable documentation snippets when editing the guides.')
-    console.log('Checking', count, 'documentation examples against the installed SDK.')
+    copyFileSync(join(root, 'tests', 'consumer', 'contract.mts'), join(consumer, 'contract.ts'))
+
+    copyFileSync(join(root, 'tests', 'consumer', 'minimal.mts'), join(consumer, 'minimal.ts'))
+    compilePrograms(['minimal.ts'], [])
+    linkDependency('@types/node')
+    compilePrograms(['*.ts'], ['node'])
+    return snippets.length
 }
 
-/** Type-check the real public imports with no DOM library and no image types on the consumer side. */
-function compileConsumer() {
+/**
+ * Check the installed declarations before and after adding Node type definitions.
+ * Both projects use strict checking and neither inherits the SDK's compiler settings.
+ *
+ * @param {string[]} include File patterns relative to the temporary application.
+ * @param {string[]} types Ambient packages explicitly enabled by this consumer.
+ */
+function compilePrograms(include, types) {
     const compilerOptions = {
         module: 'NodeNext',
         target: 'ES2024',
         lib: ['ES2024'],
-        types: ['node'],
-        typeRoots: [join(root, 'node_modules', '@types')],
+        types,
         strict: true,
         exactOptionalPropertyTypes: true,
         noUncheckedIndexedAccess: true,
         verbatimModuleSyntax: true,
         outDir: 'build',
     }
-    writeFileSync(join(sandbox, 'tsconfig.json'), JSON.stringify({ compilerOptions, include: ['*.ts'] }))
-    const examples = join(root, 'examples')
-    for (const name of readdirSync(examples)) {
-        if (!name.endsWith('.ts')) {
-            continue
-        }
-        const example = readFileSync(join(examples, name), 'utf8').replace('../src/index.js', packageName)
-        writeFileSync(join(sandbox, name), example)
-    }
-    copyFileSync(join(root, 'tests', 'consumer', 'contract.mts'), join(sandbox, 'contract.ts'))
+    writeFileSync(join(consumer, 'tsconfig.json'), JSON.stringify({ compilerOptions, include }))
     execFileSync(
         process.execPath,
         [join(root, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json'],
         {
-            cwd: sandbox,
+            cwd: consumer,
             stdio: 'inherit',
         },
     )
 }
 
 /**
- * pnpm removes the prepack hook and the package manager selection from the distribution.
- * Compare the installed bytes with the archive and then check the resulting manifest against
- * the checkout so that missing exports or accidental runtime dependencies cannot go unnoticed.
+ * Execute the compiled verifier contracts, documentation and all examples
+ * that work without optional dependencies. Only after those checks finish,
+ * enable each extension in turn and run its example against the same SDK.
  */
-function checkManifest(installedBytes) {
-    const fromArchive = execFileSync('tar', ['-xOf', tarball, 'package/package.json'])
-    assert.ok(installedBytes.equals(fromArchive), 'Installation changed the package manifest.')
-    const actual = JSON.parse(installedBytes.toString('utf8'))
-    const expected = structuredClone(manifest)
-    delete expected.packageManager
-    delete expected.scripts.prepack
-    assert.deepEqual(actual, expected)
-    assert.equal(actual.private, true)
-    assert.deepEqual(actual.dependencies ?? {}, {})
-    assert.deepEqual(actual.optionalDependencies ?? {}, {})
-    assert.deepEqual(actual.peerDependencies, { qrcode: '^1.5.4' })
-    assert.deepEqual(actual.peerDependenciesMeta, { qrcode: { optional: true } })
-}
-
-/** Check direct ESM and CommonJS loading while the only installed package is the SDK. */
-function checkConsumer() {
-    const installed = join(sandbox, 'node_modules', packageName)
-    for (const file of expectedFiles()) {
-        const actual = readFileSync(join(installed, file))
-        assert.ok(!actual.includes(root), 'Machine-specific path in ' + file)
-        if (file === 'package.json') {
-            checkManifest(actual)
-        } else {
-            assert.ok(actual.equals(readFileSync(join(root, file))), 'Installed bytes differ for ' + file)
-        }
-    }
-    assert.ok(!existsSync(join(sandbox, 'node_modules', 'qrcode')))
-    const build = join(sandbox, 'build')
+function runConsumer() {
+    const build = join(consumer, 'build')
+    const extensions = new Set(['encrypted-enrollment.js', 'render-qr-code.js'])
     for (const name of readdirSync(build)) {
-        if (name.endsWith('.js') && name !== 'render-qr-code.js') {
-            execFileSync(process.execPath, [join(build, name)], { cwd: sandbox, stdio: 'inherit' })
+        if (name.endsWith('.js') && !extensions.has(name)) {
+            execFileSync(process.execPath, [join(build, name)], { cwd: consumer, stdio: 'inherit' })
         }
     }
-    const commonJs = 'commonjs.cjs'
-    copyFileSync(join(root, 'tests', 'consumer', commonJs), join(sandbox, commonJs))
-    execFileSync(process.execPath, [commonJs], { cwd: sandbox, stdio: 'inherit' })
+    copyFileSync(join(root, 'tests', 'consumer', 'commonjs.cjs'), join(consumer, 'commonjs.cjs'))
+    execFileSync(process.execPath, ['commonjs.cjs'], { cwd: consumer, stdio: 'inherit' })
+
+    linkDependency('qrcode')
+    execFileSync(process.execPath, [join(build, 'render-qr-code.js')], { cwd: consumer, stdio: 'inherit' })
+    linkDependency('@noble/ciphers')
+    execFileSync(process.execPath, [join(build, 'encrypted-enrollment.js')], {
+        cwd: consumer,
+        stdio: 'inherit',
+    })
 }
 
 try {
-    execFileSync('corepack', ['pnpm', 'pack', '--pack-destination', sandbox], {
-        cwd: root,
-        stdio: ['ignore', 'pipe', 'inherit'],
-    })
-    const count = checkContents()
-    writeFileSync(
-        join(sandbox, 'package.json'),
-        JSON.stringify({ name: 'local-sdk-consumer', private: true, type: 'module' }),
-    )
-    execFileSync('npm', ['install', '--offline', '--no-fund', tarball], { cwd: sandbox, stdio: 'inherit' })
-    extractDocumentation()
-    compileConsumer()
-    checkConsumer()
+    const files = distributionFiles()
+    buildArchive(files)
+    installArchive(files)
+    const snippets = compileConsumer()
+    runConsumer()
+
+    const output = join(root, 'artifacts')
     mkdirSync(output, { recursive: true })
-    copyFileSync(tarball, join(output, archiveName))
     const digest = createHash('sha256').update(readFileSync(tarball)).digest('hex')
+    copyFileSync(tarball, join(output, archiveName))
     writeFileSync(join(output, archiveName + '.sha256'), digest + '  ' + archiveName + '\n')
-    console.log(
-        'Verified',
-        count,
-        'files in',
-        archiveName,
-        'and an isolated installation with no QR backend.',
-    )
+    console.log('Verified', files.length + 1, 'files and', snippets, 'README programs in', archiveName)
 } finally {
     rmSync(sandbox, { recursive: true, force: true })
 }

@@ -11,18 +11,20 @@ import {
 } from '../src/index.js'
 import { referenceSecret } from './fixtures.js'
 
+const auth = new Authenticator()
+
 test('import a Uint8Array slice from a separate Node context without retaining its backing store', () => {
     const source: unknown = runInNewContext('Uint8Array.from(bytes).subarray(1, 21)', {
         bytes: Buffer.from('_12345678901234567890_'),
     })
     assert.ok(isUint8Array(source))
-    const secret = Authenticator.secrets().fromBytes(source)
+    const secret = auth.secrets.fromBytes(source)
     source.fill(0)
     const exported = secret.revealBytes()
     assert.equal(exported.buffer.byteLength, 20)
     exported.fill(0)
 
-    const match = Authenticator.hotp().verify({
+    const match = auth.hotp.verify({
         secret,
         code: '254676',
         expectedCounter: 3n,
@@ -32,7 +34,7 @@ test('import a Uint8Array slice from a separate Node context without retaining i
 })
 
 test('other typed arrays and data views are never reinterpreted as key bytes', () => {
-    const keys = Authenticator.secrets()
+    const keys = auth.secrets
     const buffer = new ArrayBuffer(32)
     for (const value of [
         buffer,
@@ -45,14 +47,14 @@ test('other typed arrays and data views are never reinterpreted as key bytes', (
 })
 
 test('reusing a module across keys and complete search windows does not retain caller state', () => {
-    const timed = Authenticator.totp()
+    const timed = auth.totp
     const input = {
         secret: referenceSecret(),
         unixSeconds: 99n,
         code: '46119246',
         window: { pastSteps: 2, futureSteps: 2 },
     }
-    const second = Authenticator.secrets().fromBytes(new Uint8Array(32).fill(7))
+    const second = auth.secrets.fromBytes(new Uint8Array(32).fill(7))
     const otherCode = timed.generate({ secret: second, unixSeconds: 99n }).code.reveal()
     for (let attempt = 0; attempt < 3; attempt++) {
         assert.deepEqual(timed.verify(input), { matchedStep: 1n, offsetSteps: -2 })
@@ -62,10 +64,10 @@ test('reusing a module across keys and complete search windows does not retain c
     }
 })
 
-const timed = Authenticator.totp()
-const counter = Authenticator.hotp()
-const ocra = Authenticator.ocra()
-const scan = Authenticator.scan()
+const timed = auth.totp
+const counter = auth.hotp
+const ocra = auth.ocra
+const scan = auth.scan
 
 // Reflect.apply models JavaScript callers without weakening the SDK's TypeScript signatures.
 const operations = {
@@ -92,14 +94,14 @@ for (const [name, invoke] of Object.entries(operations)) {
 
 test('reject a missing or non-callable custom QR renderer at selection time', () => {
     for (const invalid of [null, {}, { renderPng: 1 }]) {
-        assert.throws(() => Reflect.apply(Authenticator.qr, Authenticator, [invalid]), QrRenderingError)
+        assert.throws(() => Reflect.construct(Authenticator, [{ qrRenderer: invalid }]), QrRenderingError)
     }
 })
 
 test('trim only permitted outer spaces and preserve internal separators during batch import', () => {
     const suffix = '?secret=' + referenceSecret(20).revealBase32()
     const link = 'otpauth://totp/\u00a0Shop\u3000:\u202fA\u2003\u2003B\u2007' + suffix
-    const parser = Authenticator.enrollmentUris()
+    const parser = auth.enrollment
     const [entry] = parser.parseBatch([link])
     assert.equal(entry?.issuer, 'Shop')
     assert.equal(entry?.accountName, 'A\u2003\u2003B')

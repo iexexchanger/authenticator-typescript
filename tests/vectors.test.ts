@@ -3,8 +3,15 @@ import assert from 'node:assert/strict'
 import { Authenticator, TotpProfile, CounterExhaustedError } from '../src/index.js'
 import { rows, referenceSecret, width } from './fixtures.js'
 
-/** Use decimal strings for counters before JSON decoding, including the final signed 64-bit position. */
-function numericRow(line: string) {
+const auth = new Authenticator()
+
+/**
+ * Preserve the counter's decimal text before JSON decoding so the final signed 64-bit position
+ * survives the round trip. Every fixture covers generation and the corresponding public verifier.
+ *
+ * @param line One public record from the Rust interoperability example.
+ */
+function numericRow(line: string): void {
     const exact = line.replace(/"counter":(\d+)/, '"counter":"$1"')
     const row: unknown = JSON.parse(exact)
     assert.ok(typeof row === 'object' && row !== null)
@@ -14,13 +21,13 @@ function numericRow(line: string) {
             typeof row.code === 'string' &&
             typeof row.digits === 'number',
     )
-    const secret = Authenticator.secrets().fromBytes(Buffer.from(row.secret_hex, 'hex'))
+    const secret = auth.secrets.fromBytes(Buffer.from(row.secret_hex, 'hex'))
     const digits = width(row.digits)
     const code = row.code
     if (row.kind === 'hotp') {
         assert.ok('counter' in row && typeof row.counter === 'string')
         const counter = BigInt(row.counter)
-        const module = Authenticator.hotp(digits)
+        const module = auth.forProfile({ kind: 'hotp', digits })
         assert.equal(module.generate({ secret, counter }).reveal(), code)
         const verify = () => module.verify({ secret, code, expectedCounter: counter })
         if (counter === 9223372036854775807n) {
@@ -36,7 +43,7 @@ function numericRow(line: string) {
     const algorithm = row.algorithm
     assert.ok(algorithm === 'SHA1' || algorithm === 'SHA256' || algorithm === 'SHA512')
     const profile = TotpProfile.custom({ algorithm, digits, periodSeconds: row.period })
-    const module = Authenticator.totp(profile)
+    const module = auth.forProfile(profile)
     const unixSeconds = row.unix_seconds
     const generated = module.generate({ secret, unixSeconds })
     const step = BigInt(unixSeconds) / BigInt(row.period)
@@ -61,8 +68,8 @@ for (const [name, count] of [
             const length = width(Number(size))
             const module =
                 name === 'mixed-v1.tsv'
-                    ? Authenticator.mixedCodes(length)
-                    : Authenticator.letterCodes(length)
+                    ? auth.forProfile({ kind: 'mixed-v1', length })
+                    : auth.forProfile({ kind: 'letters-v1', length })
             const input = { secret: referenceSecret(), unixSeconds: BigInt(time) }
             assert.equal(module.generate(input).code.reveal(), code)
             assert.equal(module.verify({ ...input, code })?.matchedStep, BigInt(time) / 30n)
@@ -77,7 +84,7 @@ for (const [index, line] of actions.entries()) {
     test(`Scan signed operation ${index + 1}`, () => {
         const [originalPayload, response] = line.split('\t')
         assert.ok(originalPayload && response)
-        const scan = Authenticator.scan()
+        const scan = auth.scan
         const input = {
             secret: referenceSecret(),
             originalPayload,
@@ -113,7 +120,7 @@ for (const [digit, response] of answers.entries()) {
     test(`RFC 6287 QN08 question ${digit}`, () => {
         const question = String(digit).repeat(8)
         const input = { secret: referenceSecret(20), question, response }
-        assert.equal(Authenticator.ocra().verify(input), true)
-        assert.equal(Authenticator.ocra().verify({ ...input, response: response + ' ' }), false)
+        assert.equal(auth.ocra.verify(input), true)
+        assert.equal(auth.ocra.verify({ ...input, response: response + ' ' }), false)
     })
 }

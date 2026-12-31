@@ -1,35 +1,69 @@
 import { inspect } from 'node:util'
 
-/** Private slots keep credential text out of object spreads, ordinary JSON and console inspection. */
+const placeholder = '[redacted]'
+
+/**
+ * Define one disclosure policy for all secret-bearing values.
+ *
+ * Ordinary serialization, text conversion and Node inspection each use a
+ * distinct hook. These hooks limit accidental disclosure by applications.
+ * Explicit exports, debuggers and custom serializers still require care.
+ */
 export abstract class Redacted {
-    /** Replace the whole value before a JSON serializer walks nested fields. */
+    /**
+     * Replace a complete value before the serializer visits any public fields.
+     *
+     * @returns The same placeholder whether the object is nested or at the root.
+     */
     toJSON(): string {
-        return '[redacted]'
+        return placeholder
     }
 
-    /** Do not implicitly convert a protected value into its original text. */
+    /**
+     * Keep template strings and implicit string conversions independent of the value.
+     *
+     * @returns A fixed marker shared by all protected values.
+     */
     toString(): string {
-        return '[redacted]'
+        return placeholder
     }
 
-    /** Hide nested details from Node's default console formatter. */
+    /**
+     * Intercept the default formatter used by console output and util.inspect.
+     *
+     * @internal
+     * @returns A fixed marker without identity fields, lengths or token metadata.
+     */
     [inspect.custom](): string {
-        return '[redacted]'
+        return placeholder
     }
 }
 
-/** Carry a code, recovery value or enrollment link until its owner deliberately reads the text. */
+/**
+ * Keep exact protocol text in a private slot until deliberate disclosure.
+ *
+ * No character is transformed here. Numeric responses retain leading zeroes
+ * and operation or enrollment payloads retain their original encoded bytes.
+ */
 export class SensitiveText extends Redacted {
     readonly #text: string
 
-    /** Capture the exact protocol spelling without case folding or whitespace handling. */
+    /**
+     * Capture a validated value without adding an enumerable text property.
+     *
+     * @param text Complete code, recovery value or protocol payload.
+     */
     constructor(text: string) {
         super()
         this.#text = text
         Object.freeze(this)
     }
 
-    /** Disclose sensitive text to the authorized caller. Do not put the result in logs. */
+    /**
+     * Release the complete value to an authorized application component.
+     *
+     * @returns A plain string. Protect this copy from logs and telemetry.
+     */
     reveal(): string {
         return this.#text
     }

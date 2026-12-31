@@ -202,4 +202,4 @@ To run the checks from a source checkout, use the runtime in `.nvmrc` and the pa
 
 ## License
 
-[MIT](LICENSE) © 2026 iEXExchanger
+[MIT](LICENSE) © 2027 iEXExchanger
